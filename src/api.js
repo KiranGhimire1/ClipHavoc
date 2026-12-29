@@ -82,9 +82,102 @@ async function clipUser(request, env) {
   }
   name = name.trim().slice(0, 80);
   const admin = env.ADMIN_EMAIL?.trim().toLowerCase();
-  if (admin && admin === email.toLowerCase()) return { id, email, name: name || "Admin", role: "admin" };
-  const profile = await env.DB.prepare("SELECT name, role FROM profiles WHERE id = ?").bind(id).first();
-  return { id, email, name: profile?.name || name, role: profile?.role || null };
+  if (admin && admin === email.toLowerCase()) {
+    return { id, email, name: name || "Admin", role: "admin", verified: true, canReview: true, discord: "" };
+  }
+  const profile = await env.DB.prepare(`SELECT name, ${clipRole} AS role, verified, can_review, discord
+    FROM profiles WHERE id = ?`).bind(id).first();
+  return { id, email, name: profile?.name || name, role: profile?.role || null,
+    verified: profile?.role === "manager" || !!profile?.verified,
+    canReview: profile?.role === "manager" && !!profile.can_review, discord: profile?.discord || "" };
+}
+
+// The old profile column still has its original creator/clipper CHECK constraint.
+// Neither role grants admin. Only the configured, authenticated email does.
+const clipRole = "COALESCE(studio_role, CASE WHEN role='creator' THEN 'client' ELSE 'clipper' END)";
+const clipClientId = "CASE WHEN c.currency IS NULL THEN c.creator_id ELSE c.client_id END";
+const clipLive = "NOT EXISTS (SELECT 1 FROM campaign_reports r WHERE r.campaign_id=c.id)";
+const clipOpen = `(c.status='open' AND (c.deadline='' OR c.deadline>=date('now')) AND ${clipLive})`;
+const clipReviewStatus = "CASE WHEN s.revision=1 THEN 'revision' ELSE s.status END";
+
+function clipRoleRequired(user, ...roles) {
+  clipCheck(roles.includes(user.role), 403, "You do not have permission for this action.");
+}
+
+function clipParticipant(user) {
+  clipRoleRequired(user, "admin", "manager", "clipper");
+  clipCheck(user.verified, 403, "Your clipper profile needs verification first.");
+}
+
+function clipMoney(rate) {
+  if (rate == null || rate === "") return 0;
+  clipCheck(["string","number"].includes(typeof rate) && /^\d{1,8}(?:\.\d{1,2})?$/.test(String(rate)),
+    400, "Use a nonnegative rate with up to two decimal places.");
+  const [whole, cents = ""] = String(rate).split(".");
+  return Number(whole) * 100 + Number(cents.padEnd(2, "0"));
+}
+
+function clipCurrency(value) {
+  const currency = clipText(value, "the currency", 3).toUpperCase() || "USD";
+  clipCheck(/^[A-Z]{3}$/.test(currency), 400, "Use a three-letter currency code.");
+  return currency;
+}
+
+// A single D1 transaction guards the full state transition. The audit row
+// doubles as an operation token so an ineligible retry cannot create a task,
+// repeat a payout request or leave an audit entry for a failed operation.
+async function clipChange({ db, user, now }, action, subject, campaignId, check, writes, options = {}) {
+  const event = crypto.randomUUID();
+  const [condition, ...params] = check;
+  // Recheck revocable roles and verification at the time of the write.
+  const actor = !user.role || user.role === "admin" ? ["1"] :
+    [`EXISTS (SELECT 1 FROM profiles WHERE id=? AND ${clipRole}=? AND verified=? AND can_review=?)`,
+      user.id, user.role, +user.verified, +user.canReview];
+  const audit = db.prepare(`INSERT INTO studio_audit(id,actor_id,actor_name,action,subject_id,campaign_id,created_at)
+    SELECT ?,?,?,?,?,?,? WHERE (${condition}) AND ${actor[0]}`)
+    .bind(event, user.id, user.name || "Member", action, subject, campaignId, now, ...params, ...actor.slice(1));
+  const commands = writes.map(([query, ...args]) => {
+    if (!query.includes("@authorized")) throw new Error("Missing authorization predicate");
+    return db.prepare(query.replace("@authorized", "EXISTS (SELECT 1 FROM studio_audit WHERE id=?)")).bind(...args, event);
+  });
+  const [result] = await db.batch([audit, ...commands]);
+  clipCheck(result.meta.changes === 1, 409, options.error || "This item is unavailable or has already changed.");
+  return clipJson(options.body || { ok: true, id: subject }, options.created ? 201 : 200);
+}
+
+async function clipOnboard(ctx, data) {
+  const { user, now } = ctx;
+  clipCheck(!user.role, 409, "Your account already has a role.");
+  const role = clipChoice(data.role, ["client","clipper"], "role");
+  const name = clipText(data.name, "your display name", 80) || user.name || (role === "client" ? "Client" : "Clipper");
+  const discord = clipText(data.discord, "your Discord handle", 80);
+  const next = { ...user, name, role, discord, verified:false, canReview:false };
+  return clipChange({ ...ctx, user: { ...user, name } }, "Joined as " + role, user.id, null,
+    ["NOT EXISTS (SELECT 1 FROM profiles WHERE id=?)", user.id],
+    [[`INSERT INTO profiles(id,name,role,studio_role,discord,member_email,created_at)
+      SELECT ?,?,?,?,?,?,? WHERE @authorized`, user.id, name, role === "client" ? "creator" : "clipper",
+      role, discord, user.email, now]], { created:true, body:{ user:next } });
+}
+
+async function clipMember(ctx, id, data) {
+  const { db, user } = ctx;
+  clipRoleRequired(user, "admin");
+  clipCheck(id !== user.id, 403, "The owner role is configured separately.");
+  const old = await db.prepare(`SELECT ${clipRole} AS role,verified,can_review FROM profiles WHERE id=?`).bind(id).first();
+  clipCheck(old, 404, "Member not found.");
+  const role = clipChoice(data.role ?? old.role, ["manager","client","clipper"], "member role");
+  const verify = data.verified ?? (old.role === role && !!old.verified);
+  const review = data.canReview ?? (old.role === role && !!old.can_review);
+  clipCheck(typeof verify === "boolean" && typeof review === "boolean", 400, "Choose valid account permissions.");
+  const verified = role === "manager" || (role === "clipper" && verify);
+  const canReview = role === "manager" && review;
+  const action = role !== old.role ? "Assigned " + role + " role" :
+    role === "manager" ? (canReview ? "Enabled campaign review" : "Removed campaign review") :
+    verified ? "Verified clipper" : "Updated member access";
+  return clipChange(ctx, action, id, null,
+    [`EXISTS (SELECT 1 FROM profiles WHERE id=? AND ${clipRole}=? AND verified=? AND can_review=?)`,
+      id, old.role, old.verified, old.can_review],
+    [[`UPDATE profiles SET studio_role=?,verified=?,can_review=? WHERE id=? AND @authorized`, role, +verified, +canReview, id]]);
 }
 
 const clipContentFields = `id, type, title, body, category, url, image, published,
@@ -129,105 +222,345 @@ async function clipEditContent(db, method, id, data, now) {
   return clipJson({ ok: true, id }, 201);
 }
 
-const clipOpen = "(c.status = 'open' AND (c.deadline = '' OR c.deadline >= date('now')))";
 
 async function clipDashboard(db, user) {
-  const admin = user.role === "admin", clipper = user.role === "clipper";
-  const campaigns = db.prepare(`SELECT c.id, c.title, c.brief, c.platform, c.budget,
-      c.deadline, c.created_at AS createdAt, p.name AS creatorName,
-      CASE WHEN ${clipOpen} THEN 'open' ELSE 'closed' END AS status,
-      ${clipper ? "CASE WHEN a.status = 'accepted' THEN c.source_url ELSE '' END" : "c.source_url"} AS sourceUrl
-    FROM campaigns c JOIN profiles p ON p.id = c.creator_id
-    ${clipper ? "LEFT JOIN applications a ON a.campaign_id = c.id AND a.clipper_id = ?" : ""}
-    WHERE ${admin ? "1" : clipper ? `(${clipOpen} OR a.id IS NOT NULL)` : "c.creator_id = ?"}
-    ORDER BY c.created_at DESC, c.id`);
-  const scope = admin ? "1" : clipper ? "item.clipper_id = ?" : "c.creator_id = ?";
-  const records = (table, details) => db.prepare(`SELECT item.id, item.status, item.created_at AS createdAt,
-      item.campaign_id AS campaignId, c.title AS campaignTitle, p.name AS clipperName, ${details}
-    FROM ${table} item JOIN campaigns c ON c.id = item.campaign_id
-    JOIN profiles p ON p.id = item.clipper_id WHERE ${scope}
-    ORDER BY item.created_at DESC, item.id`);
-  const queries = [
-    campaigns,
-    records("applications", "item.message"),
-    records("submissions", "item.url, item.notes, item.feedback"),
-  ];
-  const [rows, content, inquiries] = await Promise.all([
-    db.batch(queries.map(q => admin ? q : q.bind(user.id))),
-    admin ? clipContent(db, true) : [],
-    admin ? db.prepare(`SELECT id, name, email, message, created_at AS createdAt
-      FROM inquiries ORDER BY created_at DESC, id`).all().then(r => r.results) : [],
-  ]);
-  return clipJson({
-    user, campaigns: rows[0].results, applications: rows[1].results,
-    submissions: rows[2].results, content, inquiries,
-  });
-}
+  const admin = user.role === "admin", manager = user.role === "manager", client = user.role === "client";
+  const result = { user, users:[], campaigns:[], applications:[], tasks:[], submissions:[],
+    earnings:[], payments:[], reports:[], audit:[], content:[], inquiries:[] };
+  if (!client && !user.verified) return clipJson(result);
+  const queries = {};
+  const read = (key, sql) => {
+    queries[key] = db.prepare(`WITH viewer AS (SELECT ? AS uid) ${sql}`).bind(user.id);
+  };
+  const staff = admin ? "1" : manager ? "c.manager_id IS v.uid" : "0";
+  const assigned = client ? `${clipClientId} IS v.uid` : staff;
+  const opportunity = client ? assigned : `(${staff} OR ${clipOpen} OR mine.id IS NOT NULL)`;
+  const clientFields = `c.id,c.title,c.platform,c.deadline,c.created_at AS createdAt,
+    CASE WHEN ${clipOpen} THEN 'open' ELSE 'closed' END AS status`;
+  const memberFields = `,c.brief,c.rate_minor/100.0 AS rate,COALESCE(c.currency,'USD') AS currency,
+    CASE WHEN ${staff} OR mine.status='accepted' THEN c.source_url ELSE '' END AS sourceUrl,
+    CASE WHEN ${staff} THEN c.budget ELSE '' END AS budget,
+    CASE WHEN ${staff} THEN c.manager_id END AS managerId,CASE WHEN ${staff} THEN mp.name END AS managerName,
+    CASE WHEN ${staff} THEN ${clipClientId} END AS clientId,CASE WHEN ${staff} THEN cp.name END AS clientName,
+    (${staff}) AS canManage, (${staff} AND ${user.canReview ? 1 : 0}) AS canReview`;
+  read("campaigns", `SELECT ${clientFields}${client ? "" : memberFields}
+    FROM campaigns c CROSS JOIN viewer v
+    LEFT JOIN applications mine ON mine.campaign_id=c.id AND mine.clipper_id=v.uid
+    LEFT JOIN profiles mp ON mp.id=c.manager_id LEFT JOIN profiles cp ON cp.id=${clipClientId}
+    WHERE ${opportunity} ORDER BY c.created_at DESC,c.id`);
 
-async function clipCampaign(db, user, data, now) {
-  const id = crypto.randomUUID();
-  const title = clipText(data.title, "a title", 160, true);
-  const brief = clipText(data.brief, "the campaign brief", 8000, true);
-  const source = clipLink(data.sourceUrl, "the source video", true);
-  const platform = clipText(data.platform, "a platform", 100, true);
-  const budget = clipText(typeof data.budget === "number" ? String(data.budget) : data.budget, "the budget", 100);
-  const deadline = clipText(data.deadline, "the deadline", 10);
-  if (deadline) {
-    const parsed = new Date(deadline + "T00:00:00Z");
-    clipCheck(/^\d{4}-\d{2}-\d{2}$/.test(deadline) && !isNaN(parsed.valueOf()) &&
-      parsed.toISOString().slice(0, 10) === deadline && deadline >= now.slice(0, 10),
-      400, "Choose a valid deadline today or later.");
+  if (client || admin || manager) {
+    // Aggregates are computed from current records, never accepted from clients.
+    read("metrics", `SELECT c.id AS campaignId,
+      (SELECT count(*) FROM applications a WHERE a.campaign_id=c.id AND a.status='accepted') AS joined,
+      (SELECT count(*) FROM tasks t JOIN applications a ON a.id=t.application_id WHERE a.campaign_id=c.id) AS tasks,
+      count(s.id) AS submitted,
+      count(CASE WHEN s.status='approved' THEN 1 END) AS approved,
+      count(CASE WHEN s.status='rejected' THEN 1 END) AS rejected,
+      count(CASE WHEN s.revision=1 THEN 1 END) AS revision
+      FROM campaigns c CROSS JOIN viewer v LEFT JOIN submissions s ON s.campaign_id=c.id
+      WHERE ${assigned} GROUP BY c.id`);
+    read("reports", `SELECT r.id,c.id AS campaignId,c.title AS campaignTitle,r.summary,r.views,r.engagements,
+      r.created_at AS createdAt FROM campaign_reports r JOIN campaigns c ON c.id=r.campaign_id
+      CROSS JOIN viewer v WHERE ${assigned} ORDER BY r.created_at DESC`);
   }
-  await db.prepare(`INSERT INTO campaigns (id,creator_id,title,brief,source_url,platform,budget,deadline,status,created_at)
-    VALUES (?,?,?,?,?,?,?,?,'open',?)`).bind(id, user.id, title, brief, source, platform, budget, deadline, now).run();
-  return clipJson({ ok: true, id }, 201);
-}
-
-// Put eligibility checks in the write itself. Closing a campaign or reviewing
-// the same item from another tab cannot bypass a check made on an earlier read.
-async function clipApply(db, user, data, now, submit) {
-  const id = crypto.randomUUID();
-  const campaign = clipText(data.campaignId, "the campaign", 64, true);
-  if (submit) {
-    const url = clipLink(data.url, "the clip", true);
-    const notes = clipText(data.notes, "notes", 3000);
-    const result = await db.prepare(`INSERT INTO submissions
-      (id,campaign_id,clipper_id,url,notes,status,feedback,created_at)
-      SELECT ?,c.id,a.clipper_id,?,?,'pending','',? FROM campaigns c
-      JOIN applications a ON a.campaign_id = c.id WHERE c.id = ?
-      AND a.clipper_id = ? AND a.status = 'accepted' AND ${clipOpen}
-      ON CONFLICT(campaign_id,url) DO NOTHING`).bind(id, url, notes, now, campaign, user.id).run();
-    clipCheck(result.meta.changes, 409, "Submit a new clip to an open campaign that accepted you.");
-  } else {
-    const message = clipText(data.message, "your application", 3000);
-    const result = await db.prepare(`INSERT INTO applications (id,campaign_id,clipper_id,message,status,created_at)
-      SELECT ?,c.id,?,?,'pending',? FROM campaigns c WHERE c.id = ? AND ${clipOpen}
-      ON CONFLICT(campaign_id,clipper_id) DO NOTHING`).bind(id, user.id, message, now, campaign).run();
-    clipCheck(result.meta.changes, 409, "This campaign is unavailable or you already applied.");
+  if (!client) {
+    const common = `c.id AS campaignId,c.title AS campaignTitle,p.id AS clipperId,p.name AS clipperName,
+      p.id=v.uid AS isMine`;
+    const records = `JOIN campaigns c ON c.id=a.campaign_id JOIN profiles p ON p.id=a.clipper_id CROSS JOIN viewer v
+      WHERE (${staff} OR p.id=v.uid)`;
+    read("applications", `SELECT a.id,a.status,a.message,a.created_at AS createdAt,p.discord,${common}
+      FROM applications a ${records} ORDER BY a.created_at DESC`);
+    read("tasks", `SELECT t.id,t.application_id AS applicationId,t.title,t.brief,t.rate_minor/100.0 AS rate,t.currency,
+      t.created_at AS createdAt,t.started_at AS startedAt,${common},
+      CASE WHEN s.revision=1 THEN 'revision' WHEN s.status='pending' THEN 'submitted'
+        WHEN s.status IS NOT NULL THEN s.status WHEN t.started_at IS NULL THEN 'assigned' ELSE 'started' END AS status
+      FROM tasks t JOIN applications a ON a.id=t.application_id LEFT JOIN submissions s ON s.task_id=t.id
+      ${records} ORDER BY t.created_at DESC`);
+    read("submissions", `SELECT s.id,s.task_id AS taskId,s.url,s.notes,s.feedback,s.version,
+      ${clipReviewStatus} AS status,s.created_at AS createdAt,${common}
+      FROM submissions s JOIN applications a ON a.campaign_id=s.campaign_id AND a.clipper_id=s.clipper_id
+      ${records} ORDER BY s.created_at DESC`);
+    const finance = `e.amount_minor/100.0 AS amount,e.currency,${common}`;
+    const moneyScope = `JOIN submissions s ON s.id=e.submission_id JOIN campaigns c ON c.id=s.campaign_id
+      JOIN profiles p ON p.id=s.clipper_id CROSS JOIN viewer v WHERE ${admin ? "1" : "p.id=v.uid"}`;
+    read("earnings", `SELECT e.id,e.submission_id AS submissionId,e.created_at AS createdAt,${finance},
+      CASE WHEN f.paid_at IS NOT NULL THEN 'paid' WHEN f.id IS NULL THEN 'available' ELSE 'requested' END AS status
+      FROM earnings e LEFT JOIN payments f ON f.earning_id=e.id ${moneyScope} ORDER BY e.created_at DESC`);
+    read("payments", `SELECT f.id,f.earning_id AS earningId,f.created_at AS createdAt,f.reference,f.paid_at AS paidAt,
+      CASE WHEN f.paid_at IS NOT NULL THEN 'paid' ELSE 'requested' END AS status,${finance}
+      FROM payments f JOIN earnings e ON e.id=f.earning_id ${moneyScope} ORDER BY f.created_at DESC`);
   }
-  return clipJson({ ok: true, id }, 201);
+  if (admin || manager) {
+    read("audit", `SELECT l.id,l.actor_name AS actorName,l.action,l.campaign_id AS campaignId,c.title AS campaignTitle,
+      l.created_at AS createdAt FROM studio_audit l LEFT JOIN campaigns c ON c.id=l.campaign_id CROSS JOIN viewer v
+      WHERE ${admin ? "1" : "(l.actor_id=v.uid OR (c.manager_id=v.uid AND l.action NOT IN ('Payment requested','Payment recorded')))"}
+      ORDER BY l.created_at DESC,l.rowid DESC LIMIT 200`);
+  }
+  if (admin) {
+    read("users", `SELECT id,name,member_email AS email,${clipRole} AS role,verified,can_review AS canReview,discord,
+      created_at AS createdAt FROM profiles CROSS JOIN viewer v WHERE id<>v.uid ORDER BY created_at DESC`);
+    read("inquiries", `SELECT id,name,email,message,created_at AS createdAt FROM inquiries CROSS JOIN viewer v
+      ORDER BY created_at DESC`);
+  }
+  const batch = await db.batch(Object.values(queries));
+  const rows = Object.fromEntries(Object.keys(queries).map((key,i) => [key, batch[i].results]));
+  const metrics = new Map((rows.metrics || []).map(({ campaignId, ...counts }) => [campaignId, counts]));
+  delete rows.metrics;
+  Object.assign(result, rows);
+  for (const member of result.users) {
+    member.verified = !!member.verified;
+    member.canReview = !!member.canReview;
+  }
+  for (const campaign of result.campaigns) {
+    if (!client) {
+      campaign.canManage = !!campaign.canManage;
+      campaign.canReview = !!campaign.canReview;
+    }
+    if (metrics.has(campaign.id)) campaign.metrics = metrics.get(campaign.id);
+  }
+  for (const report of result.reports) report.metrics = metrics.get(report.campaignId);
+  for (const key of ["applications","tasks","submissions","earnings","payments"]) {
+    for (const item of result[key]) item.isMine = !!item.isMine;
+  }
+  if (admin) result.content = await clipContent(db, true);
+  return clipJson(result);
 }
 
-async function clipReview(db, user, resource, id, data) {
+
+function clipStaff(user, row, review = false) {
+  if (user.role === "admin") return;
+  clipCheck(user.role === "manager" && row.manager_id === user.id, 403, "Only assigned campaign staff can do this.");
+  if (review) clipCheck(user.canReview, 403, "An administrator must grant review permission.");
+}
+
+function clipAssignments(client, manager) {
+  return [`(? IS NULL OR EXISTS (SELECT 1 FROM profiles WHERE id=? AND ${clipRole}='client'))
+    AND (? IS NULL OR EXISTS (SELECT 1 FROM profiles WHERE id=? AND ${clipRole}='manager'))`, client, client, manager, manager];
+}
+
+async function clipCampaign(ctx, id, data) {
+  const { db, user, now } = ctx;
+  clipRoleRequired(user, "manager", "admin");
   const admin = user.role === "admin";
-  const owner = admin ? "" : " AND creator_id = ?";
-  const args = admin ? [id] : [id, user.id];
-  let result;
-  if (resource === "campaigns") {
-    const status = clipChoice(data.status, ["open","closed"], "campaign status");
-    result = await db.prepare(`UPDATE campaigns SET status=? WHERE id=? ${owner}
-      AND (? = 'closed' OR deadline = '' OR deadline >= date('now'))`).bind(status, ...args, status).run();
-  } else {
-    const submission = resource === "submissions";
-    const status = clipChoice(data.status, submission ? ["approved","rejected"] : ["accepted","declined"], "decision");
-    const values = submission ? [status, clipText(data.feedback, "feedback", 3000)] : [status];
-    const onlyOpen = status === "accepted" ? " AND " + clipOpen : "";
-    result = await db.prepare(`UPDATE ${submission ? "submissions" : "applications"}
-      SET status=? ${submission ? ",feedback=?" : ""} WHERE id=? AND status='pending'
-      AND campaign_id IN (SELECT c.id FROM campaigns c WHERE 1 ${owner} ${onlyOpen})`).bind(...values, ...args).run();
+  if (!id) {
+    const campaignId = crypto.randomUUID();
+    const title = clipText(data.title, "a title", 160, true);
+    const brief = clipText(data.brief, "the campaign brief", 8000, true);
+    const source = clipLink(data.sourceUrl, "the source video", true);
+    const platform = clipText(data.platform, "a platform", 100, true);
+    const budget = clipText(typeof data.budget === "number" ? String(data.budget) : data.budget, "the budget", 100);
+    const deadline = clipText(data.deadline, "the deadline", 10);
+    if (deadline) {
+      const parsed = new Date(deadline + "T00:00:00Z");
+      clipCheck(/^\d{4}-\d{2}-\d{2}$/.test(deadline) && !isNaN(parsed.valueOf()) &&
+        parsed.toISOString().slice(0, 10) === deadline && deadline >= now.slice(0, 10),
+        400, "Choose a valid deadline today or later.");
+    }
+    clipCheck(admin || (!data.clientId && (!data.managerId || data.managerId === user.id)),
+      403, "Only administrators can assign campaign members.");
+    const client = clipText(data.clientId, "the client", 256) || null;
+    const manager = admin ? clipText(data.managerId, "the manager", 256) || null : user.id;
+    const rate = clipMoney(data.rate), currency = clipCurrency(data.currency);
+    return clipChange(ctx, "Created campaign", campaignId, campaignId, clipAssignments(client,manager),
+      [[`INSERT INTO campaigns(id,creator_id,title,brief,source_url,platform,budget,deadline,status,created_at,
+         manager_id,client_id,rate_minor,currency) SELECT ?,?,?,?,?,?,?,?,'open',?,?,?,?,? WHERE @authorized`,
+        campaignId,user.id,title,brief,source,platform,budget,deadline,now,manager,client,rate,currency]],
+      {created:true,error:"Choose an existing client and manager or leave them unassigned."});
   }
-  clipCheck(result.meta.changes, 404, "This item is unavailable or no longer open for changes.");
-  return clipJson({ ok: true });
+  const row = await db.prepare(`SELECT c.*,${clipClientId} AS client FROM campaigns c WHERE c.id=?`).bind(id).first();
+  clipCheck(row, 404, "Campaign not found.");
+  clipStaff(user, row);
+  const editing = ["managerId","clientId","rate","currency"].some(key => key in data);
+  clipCheck(admin || !editing, 403, "Only administrators can change assignments or rates.");
+  clipCheck(editing || "status" in data, 400, "Choose a campaign change.");
+  const status = clipChoice(data.status ?? row.status, ["open","closed"], "campaign status");
+  if (data.status === "open") clipCheck(!row.deadline || row.deadline >= now.slice(0,10), 409, "This deadline has passed.");
+  const client = "clientId" in data ? clipText(data.clientId,"the client",256) || null : row.client;
+  const manager = "managerId" in data ? clipText(data.managerId,"the manager",256) || null : row.manager_id;
+  const rate = "rate" in data ? clipMoney(data.rate) : row.rate_minor;
+  const currency = clipCurrency(data.currency ?? row.currency);
+  const [valid, ...params] = clipAssignments("clientId" in data ? client : null,"managerId" in data ? manager : null);
+  return clipChange(ctx, editing ? "Updated campaign" : status === "open" ? "Reopened campaign" : "Closed campaign", id, id,
+    [`${valid} AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=? AND c.manager_id IS ?
+      AND c.client_id IS ? AND c.status=? AND c.rate_minor=? AND c.currency IS ? AND ${clipLive})`,
+      ...params,id,row.manager_id,row.client_id,row.status,row.rate_minor,row.currency],
+    [[`UPDATE campaigns SET status=?,client_id=?,manager_id=?,rate_minor=?,currency=? WHERE id=? AND @authorized`,
+      status,client,manager,rate,currency,id]]);
+}
+
+async function clipJoin(ctx, data) {
+  const { user,now } = ctx;
+  clipParticipant(user);
+  const id = crypto.randomUUID();
+  const campaign = clipText(data.campaignId,"the campaign",64,true);
+  const message = clipText(data.message,"your application",3000);
+  return clipChange(ctx, "Applied to campaign", id, campaign,
+    [`EXISTS (SELECT 1 FROM campaigns c WHERE c.id=? AND ${clipOpen})
+      AND NOT EXISTS (SELECT 1 FROM applications WHERE campaign_id=? AND clipper_id=?)`,
+      campaign,campaign,user.id],
+    [[`INSERT INTO applications(id,campaign_id,clipper_id,message,status,created_at)
+      SELECT ?,?,?,?,'pending',? WHERE @authorized`,id,campaign,user.id,message,now]],
+    {created:true,error:"This campaign is unavailable or you already applied."});
+}
+
+// Acceptance assigns the first task. Extra tasks can be assigned to a member
+// later. The agreed rate and currency are frozen when each task is issued.
+async function clipAssign(ctx, applicationId, data) {
+  const { db,user,now } = ctx;
+  clipRoleRequired(user,"admin","manager");
+  const extra = !applicationId;
+  const app = applicationId || clipText(data.applicationId,"the application",64,true);
+  const status = extra ? "accepted" : clipChoice(data.status,["accepted","declined"],"decision");
+  const row = await db.prepare(`SELECT c.id,c.manager_id,a.clipper_id FROM campaigns c
+    JOIN applications a ON a.campaign_id=c.id WHERE a.id=?`).bind(app).first();
+  clipCheck(row,404,"Application not found.");
+  clipStaff(user,row);
+  clipCheck(user.role === "admin" || row.clipper_id !== user.id,403,"Another reviewer must manage your application.");
+  const task = crypto.randomUUID(), writes = [];
+  if (!extra) writes.push(["UPDATE applications SET status=? WHERE id=? AND @authorized",status,app]);
+  if (status === "accepted") {
+    const title = clipText(data.title,"the task title",160) || null;
+    const brief = clipText(data.brief,"the task brief",8000) || null;
+    writes.push([`INSERT INTO tasks(id,application_id,title,brief,rate_minor,currency,created_at)
+      SELECT ?,?,COALESCE(?,c.title),COALESCE(?,c.brief),c.rate_minor,COALESCE(c.currency,'USD'),?
+      FROM campaigns c WHERE c.id=? AND @authorized`,task,app,title,brief,now,row.id]);
+  }
+  return clipChange(ctx, extra ? "Assigned task" : status === "accepted" ? "Accepted application and assigned task" :
+    "Declined application", extra ? task : app,row.id,
+    [`EXISTS (SELECT 1 FROM applications a JOIN campaigns c ON c.id=a.campaign_id
+      WHERE a.id=? AND a.status=? AND c.manager_id IS ? AND ${status === "accepted" ? clipOpen : clipLive})`,
+      app,extra ? "accepted" : "pending",row.manager_id], writes, {created:extra});
+}
+
+async function clipTask(ctx, taskId, data) {
+  const { db,user,now } = ctx;
+  clipParticipant(user);
+  const start = !!taskId;
+  const id = taskId || clipText(data.taskId,"the task",64,true);
+  const task = await db.prepare(`SELECT t.id,a.campaign_id,t.started_at,s.id AS submission,s.revision,s.version
+    FROM tasks t JOIN applications a ON a.id=t.application_id LEFT JOIN submissions s ON s.task_id=t.id
+    WHERE t.id=? AND a.clipper_id=? AND a.status='accepted'`).bind(id,user.id).first();
+  clipCheck(task,404,"Assigned task not found.");
+  const campaign = task.campaign_id;
+  const available = `EXISTS (SELECT 1 FROM campaigns c WHERE c.id=? AND ${clipOpen})`;
+  if (start) {
+    clipChoice(data.status,["started"],"task status");
+    return clipChange(ctx,"Started task",id,campaign,
+      [`${available} AND EXISTS (SELECT 1 FROM tasks WHERE id=? AND started_at IS NULL)`,campaign,id],
+      [["UPDATE tasks SET started_at=? WHERE id=? AND @authorized",now,id]]);
+  }
+  clipCheck(task.started_at && (!task.submission || task.revision),409,"Start the task before submitting, or wait for revision feedback.");
+  const url = clipLink(data.url,"the clip",true);
+  const notes = clipText(data.notes,"notes",3000);
+  const submission = task.submission || crypto.randomUUID();
+  const state = task.submission ? ["EXISTS (SELECT 1 FROM submissions WHERE id=? AND revision=1 AND version=?)",submission,task.version]
+    : ["NOT EXISTS (SELECT 1 FROM submissions WHERE task_id=?)",id];
+  const write = task.submission
+    ? [`UPDATE submissions SET url=?,notes=?,revision=0,version=version+1,feedback='',created_at=?
+       WHERE id=? AND @authorized`,url,notes,now,submission]
+    : [`INSERT INTO submissions(id,campaign_id,clipper_id,url,notes,status,feedback,created_at,task_id)
+       SELECT ?,?,?,?,?,'pending','',?,? WHERE @authorized`,submission,campaign,user.id,url,notes,now,id];
+  return clipChange(ctx,task.submission ? "Submitted revision" : "Submitted clip",submission,campaign,
+    [`${available} AND ${state[0]} AND NOT EXISTS (SELECT 1 FROM submissions WHERE campaign_id=? AND url=? AND id<>?)`,
+      campaign,...state.slice(1),campaign,url,submission],[write],
+    {created:true,error:"The task is closed, has already been submitted or this link has been used."});
+}
+
+
+async function clipReview(ctx, id, data) {
+  const { db,user,now } = ctx;
+  clipRoleRequired(user,"admin","manager");
+  const row = await db.prepare(`SELECT s.*,c.manager_id,c.rate_minor,c.currency FROM submissions s
+    JOIN campaigns c ON c.id=s.campaign_id WHERE s.id=?`).bind(id).first();
+  clipCheck(row,404,"Submission not found.");
+  clipStaff(user,row,true);
+  clipCheck(user.role === "admin" || row.clipper_id !== user.id,403,"Another reviewer must review your clip.");
+  const status = clipChoice(data.status,["approved","rejected","revision"],"decision");
+  const feedback = clipText(data.feedback,"feedback",3000,status === "revision");
+  const version = Number(data.version ?? 1);
+  clipCheck(Number.isSafeInteger(version) && version > 0,400,"Check the submission version.");
+  const writes = [[`INSERT INTO submission_reviews(id,submission_id,version,reviewer_id,url,notes,decision,feedback,created_at)
+    SELECT ?,id,version,?,url,notes,?,?,? FROM submissions WHERE id=? AND @authorized`,
+    crypto.randomUUID(),user.id,status,feedback,now,id]];
+  // A pre-upgrade submission has no task. Attach a started task on its first
+  // revision request so the clipper can update it without losing the old URL.
+  if (status === "revision" && !row.task_id) {
+    const task = crypto.randomUUID();
+    writes.push([`INSERT INTO tasks(id,application_id,title,brief,rate_minor,currency,started_at,created_at)
+      SELECT ?,a.id,c.title,c.brief,c.rate_minor,COALESCE(c.currency,'USD'),?,? FROM applications a
+      JOIN campaigns c ON c.id=a.campaign_id WHERE a.campaign_id=? AND a.clipper_id=? AND @authorized`,
+      task,row.created_at,row.created_at,row.campaign_id,row.clipper_id]);
+    writes.push(["UPDATE submissions SET task_id=? WHERE id=? AND @authorized",task,id]);
+  }
+  writes.push([`UPDATE submissions SET status=?,revision=?,feedback=? WHERE id=? AND @authorized`,
+    status === "revision" ? "pending" : status, +(status === "revision"),feedback,id]);
+  if (status === "approved") {
+    writes.push([`INSERT INTO earnings(id,submission_id,amount_minor,currency,created_at)
+      SELECT ?,s.id,COALESCE(t.rate_minor,c.rate_minor),COALESCE(t.currency,c.currency,'USD'),?
+      FROM submissions s JOIN campaigns c ON c.id=s.campaign_id LEFT JOIN tasks t ON t.id=s.task_id
+      WHERE s.id=? AND COALESCE(t.rate_minor,c.rate_minor)>0 AND @authorized`,crypto.randomUUID(),now,id]);
+  }
+  const action = {approved:"Approved clip",rejected:"Rejected clip",revision:"Requested revision"}[status];
+  return clipChange(ctx,action,id,row.campaign_id,
+    [`EXISTS (SELECT 1 FROM submissions s JOIN campaigns c ON c.id=s.campaign_id
+      WHERE s.id=? AND s.status='pending' AND s.revision=0 AND s.version=? AND c.manager_id IS ? AND ${clipLive})`,
+      id,version,row.manager_id],writes,{error:"This submission changed or has already been reviewed. Refresh and try again."});
+}
+
+async function clipPayment(ctx, id, data) {
+  const { db,user,now } = ctx;
+  if (!id) {
+    clipParticipant(user);
+    const earning = clipText(data.earningId,"an earning",64,true);
+    const row = await db.prepare(`SELECT s.campaign_id FROM earnings e JOIN submissions s ON s.id=e.submission_id
+      WHERE e.id=? AND s.clipper_id=? AND s.status='approved'`).bind(earning,user.id).first();
+    clipCheck(row,404,"Earning not found.");
+    const payment = crypto.randomUUID();
+    return clipChange(ctx,"Payment requested",payment,row.campaign_id,
+      ["NOT EXISTS (SELECT 1 FROM payments WHERE earning_id=?)",earning],
+      [["INSERT INTO payments(id,earning_id,created_at) SELECT ?,?,? WHERE @authorized",payment,earning,now]],
+      {created:true,error:"A payment has already been requested for this earning."});
+  }
+  clipRoleRequired(user,"admin");
+  clipChoice(data.status,["paid"],"payment status");
+  const reference = clipText(data.reference,"a manual payment reference",160,true);
+  const row = await db.prepare(`SELECT s.campaign_id FROM payments f JOIN earnings e ON e.id=f.earning_id
+    JOIN submissions s ON s.id=e.submission_id WHERE f.id=?`).bind(id).first();
+  clipCheck(row,404,"Payment request not found.");
+  return clipChange(ctx,"Payment recorded",id,row.campaign_id,
+    ["EXISTS (SELECT 1 FROM payments WHERE id=? AND paid_at IS NULL)",id],
+    [["UPDATE payments SET paid_at=?,paid_by=?,reference=? WHERE id=? AND @authorized",now,user.id,reference,id]],
+    {error:"This manual payment is already recorded."});
+}
+
+function clipCount(value) {
+  if (value == null || value === "") return null;
+  clipCheck(["string","number"].includes(typeof value) && /^\d+$/.test(String(value)) &&
+    Number.isSafeInteger(Number(value)),400,"Metrics must be nonnegative whole numbers.");
+  return Number(value);
+}
+
+async function clipReport(ctx, data) {
+  const { db,user,now } = ctx;
+  clipRoleRequired(user,"admin","manager");
+  const campaign = clipText(data.campaignId,"the campaign",64,true);
+  const summary = clipText(data.summary,"the report summary",12000,true);
+  const views = clipCount(data.views), engagements = clipCount(data.engagements);
+  const row = await db.prepare("SELECT manager_id FROM campaigns WHERE id=?").bind(campaign).first();
+  clipCheck(row,404,"Campaign not found.");
+  clipStaff(user,row);
+  const id = crypto.randomUUID();
+  // Reported counts stay stable because publishing freezes all campaign work.
+  // Outstanding payment requests and paid records can still be processed.
+  return clipChange(ctx,"Published final report",id,campaign,
+    [`EXISTS (SELECT 1 FROM campaigns c WHERE c.id=? AND c.manager_id IS ? AND ${clipLive}
+       AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.campaign_id=c.id AND s.status='pending'))`,
+      campaign,row.manager_id],
+    [[`INSERT INTO campaign_reports(id,campaign_id,summary,views,engagements,author_id,created_at)
+       SELECT ?,?,?,?,?,?,? WHERE @authorized`,id,campaign,summary,views,engagements,user.id,now],
+      ["UPDATE campaigns SET status='closed' WHERE id=? AND @authorized",campaign]],
+    {created:true,error:"Resolve pending submissions and revisions before publishing. Each campaign allows one final report."});
 }
 
 async function clipContact(db, data, now) {
@@ -247,9 +580,14 @@ export async function handleApi(request, env) {
   const path = new URL(request.url).pathname;
   if (path !== "/api" && !path.startsWith("/api/")) return null;
   try {
-    const route = /^\/api\/([a-z]+)(?:\/([a-z0-9-]{1,64}))?\/?$/.exec(path);
+    const route = /^\/api\/([a-z]+)(?:\/([^/]{1,768}))?\/?$/.exec(path);
     clipCheck(route, 404, "Endpoint not found.");
-    const [, resource, id] = route;
+    const [, resource, rawId] = route;
+    let id;
+    if (rawId) {
+      try { id = decodeURIComponent(rawId); } catch { throw new ClipApiError(400,"Invalid record ID."); }
+      clipCheck(id.length <= 256,400,"Invalid record ID.");
+    }
     const method = request.method;
     const db = env.DB;
     const now = new Date().toISOString();
@@ -257,7 +595,7 @@ export async function handleApi(request, env) {
       const site = request.headers.get("sec-fetch-site");
       clipCheck(!site || site === "same-origin" || site === "none", 403, "Please use the ClipHavoc website.");
       const origin = request.headers.get("origin");
-      clipCheck(!origin || site === "same-origin" || origin === new URL(request.url).origin, 403, "Invalid request origin.");
+      clipCheck(!origin || origin === new URL(request.url).origin, 403, "Invalid request origin.");
     }
     if (!id && resource === "content" && method === "GET") {
       const rows = await clipContent(db);
@@ -273,42 +611,36 @@ export async function handleApi(request, env) {
     const user = await clipUser(request, env);
     if (!id && resource === "me" && method === "GET") return clipJson({ user });
     clipCheck(user, 401, "Sign in to use the studio.");
-    if (!id && resource === "onboard" && method === "POST") {
-      clipCheck(!user.role, 409, "Your account already has a role.");
-      const data = await clipBody(request);
-      const role = clipChoice(data.role, ["creator", "clipper"], "role");
-      const name = clipText(data.name, "your display name", 80) || user.name || (role === "creator" ? "Creator" : "Clipper");
-      const result = await db.prepare(`INSERT INTO profiles (id,name,role,created_at) VALUES (?,?,?,?)
-        ON CONFLICT(id) DO NOTHING`).bind(user.id, name, role, now).run();
-      clipCheck(result.meta.changes, 409, "Your account already has a role.");
-      return clipJson({ user: { ...user, role, name } }, 201);
-    }
-    const allowed = (...roles) => clipCheck(roles.includes(user.role), 403, "You do not have permission for this action.");
+    const ctx = { db,user,now };
+    if (!id && resource === "onboard" && method === "POST") return await clipOnboard(ctx,await clipBody(request));
     if (!id && resource === "dashboard" && method === "GET") {
-      allowed("admin", "creator", "clipper");
-      return await clipDashboard(db, user);
+      clipRoleRequired(user,"admin","manager","clipper","client");
+      return await clipDashboard(db,user);
     }
     if (resource === "content" && ((!id && method === "POST") || (id && ["PATCH", "DELETE"].includes(method)))) {
-      allowed("admin");
-      return await clipEditContent(db, method, id, method === "DELETE" ? {} : await clipBody(request), now);
+      clipRoleRequired(user,"admin");
+      return await clipEditContent(db,method,id,method === "DELETE" ? {} : await clipBody(request),now);
     }
-    if (["campaigns", "applications", "submissions"].includes(resource)) {
-      if (id && method === "PATCH") {
-        allowed("creator", "admin");
-        return await clipReview(db, user, resource, id, await clipBody(request));
+    if (id && resource === "users" && method === "PATCH") return await clipMember(ctx,id,await clipBody(request));
+    if ((!id && method === "POST") || (id && method === "PATCH")) {
+      const data = await clipBody(request);
+      if (user.role === "admin" && !id && ["applications","campaigns"].includes(resource)) {
+        // Legacy foreign keys require a profile for a participating owner.
+        // This row confers no administrative rights.
+        await db.prepare(`INSERT INTO profiles(id,name,role,created_at) VALUES (?,?,'clipper',?)
+          ON CONFLICT(id) DO NOTHING`).bind(user.id,user.name,now).run();
       }
-      if (!id && method === "POST") {
-        if (resource === "campaigns") {
-          allowed("creator");
-          return await clipCampaign(db, user, await clipBody(request), now);
-        }
-        allowed("clipper");
-        return await clipApply(db, user, await clipBody(request), now, resource === "submissions");
-      }
+      if (resource === "campaigns") return await clipCampaign(ctx,id,data);
+      if (resource === "applications") return id ? await clipAssign(ctx,id,data) : await clipJoin(ctx,data);
+      if (resource === "tasks") return id ? await clipTask(ctx,id,data) : await clipAssign(ctx,null,data);
+      if (resource === "submissions") return id ? await clipReview(ctx,id,data) : await clipTask(ctx,null,data);
+      if (resource === "payments") return await clipPayment(ctx,id,data);
+      if (resource === "reports" && !id) return await clipReport(ctx,data);
     }
-    return clipJson({ error: "Endpoint not found." }, 404);
+    return clipJson({ error:"Endpoint not found." },404);
   } catch (error) {
-    if (error instanceof ClipApiError) return clipJson({ error: error.message }, error.status);
-    return clipJson({ error: "The studio is temporarily unavailable. Please try again." }, 503);
+    if (error instanceof ClipApiError) return clipJson({ error:error.message },error.status);
+    console.error("Studio request failed",error?.name);
+    return clipJson({ error:"The studio is temporarily unavailable. Please try again." },503);
   }
 }

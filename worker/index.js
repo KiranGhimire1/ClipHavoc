@@ -4,19 +4,19 @@ const securityHeaders = {
   'Referrer-Policy':'strict-origin-when-cross-origin',
   'X-Frame-Options':'SAMEORIGIN',
   'Permissions-Policy':'camera=(), microphone=(), geolocation=()',
-  'Content-Security-Policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; media-src 'self' https:; frame-src https:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'"
+  'Content-Security-Policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src https:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'"
 };
 const outgoing=(body,type,cache='no-store',status=200)=>new Response(body,{status,headers:{...securityHeaders,'Content-Type':type,'Cache-Control':cache}});
 export default {
   async fetch(request, env) {
     const url=new URL(request.url);
-    if(url.pathname.startsWith('/api/')) {
+    if(url.pathname.startsWith('/api/')||url.pathname.startsWith('/slot-media/')) {
       try {
         if(!['GET','HEAD','OPTIONS'].includes(request.method)) {
           const origin=request.headers.get('Origin');
           if(origin && origin!==url.origin)return outgoing(JSON.stringify({error:'Forbidden origin'}),'application/json','no-store',403);
         }
-        const response=await handleApi(request,env);
+        const response=await handleMedia(request,env)||await handleApi(request,env);
         if(response)return response;
       } catch(error) { console.error('API error',error?.message);return outgoing(JSON.stringify({error:'An unexpected server error occurred.'}),'application/json','no-store',500); }
       return outgoing(JSON.stringify({error:'Not found'}),'application/json','no-store',404);

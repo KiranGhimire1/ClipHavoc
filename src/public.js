@@ -17,11 +17,32 @@
     {title:'Off the record', category:'motion', body:'A podcast-inspired edit concept with a bold visual point of view.', demo:true},
     {title:'The creator edit', category:'stream', body:'An original visual concept exploring personality-led content for the feed.', demo:true}
   ];
-  let projects = examples;
+  let projects = examples.map((item, index) => ({...item, slotIndex:index}));
+  let slotProjects = projects;
+  let cmsProjects = [];
   let activeFilter = 'all';
   const grid = $('#project-grid');
   const dialog = $('#project-dialog');
-  const imagePositions = ['0% 0%', '50% 0%', '100% 0%', '0% 100%', '50% 100%', '100% 100%'];
+  const imagePositions = ['0% 0%', '100% 0%', '0% 100%', '100% 100%'];
+  const heroDefaults = [
+    {title:'Motion', category:'motion', body:'A concept visual exploring moments made for the feed.', demo:true, slotIndex:0},
+    {title:'Culture', category:'podcast', body:'A concept visual inspired by conversations worth sharing.', demo:true, slotIndex:1},
+    {title:'Visuals', category:'stream', body:'A concept visual exploring creator-led content.', demo:true, slotIndex:2}
+  ];
+  let heroProjects = heroDefaults;
+  function applyImage(element, url, onReady) {
+    const source = safeUrl(url); if (!source) return;
+    const probe = new Image();
+    probe.onload = () => { if (element.isConnected) onReady(source); };
+    probe.onerror = () => {};
+    probe.src = source;
+  }
+  function setCustomBackground(element, source) {
+    element.style.backgroundImage = `linear-gradient(0deg,#1e1917a8,transparent 50%),url(${JSON.stringify(source)})`;
+    element.style.backgroundSize = 'cover'; element.style.backgroundPosition = 'center';
+    element.classList.add('has-custom-image');
+  }
+  function rebuildProjects() { projects = [...slotProjects, ...cmsProjects]; renderProjects(); }
   function safeUrl(value) {
     if (!value) return '';
     try { const u = new URL(value, location.origin); return ['http:', 'https:'].includes(u.protocol) ? u.href : ''; } catch { return ''; }
@@ -41,9 +62,12 @@
     $('p', dialog).textContent = project.body || 'A closer look at this project.';
     const art = $('.dialog-image', dialog);
     const image = safeUrl(project.image);
-    art.style.backgroundImage = image ? `url(${JSON.stringify(image)})` : "url('/media/showcase.webp')";
-    art.style.backgroundSize = image ? 'cover' : '300% 200%';
-    art.style.backgroundPosition = image ? 'center' : imagePositions[index % imagePositions.length];
+    const position = imagePositions[(project.slotIndex ?? index) % imagePositions.length];
+    art.style.backgroundImage = "url('/media/warm-portraits.webp')";
+    art.style.backgroundSize = '200% 200%';
+    art.style.backgroundPosition = position;
+    const key = String(Date.now()) + Math.random(); art.dataset.imageKey = key;
+    if (image) applyImage(art, image, source => { if (art.dataset.imageKey === key) { art.style.backgroundImage = `url(${JSON.stringify(source)})`; art.style.backgroundSize = 'cover'; art.style.backgroundPosition = 'center'; } });
     let external = $('.dialog-video', dialog);
     if (external) external.remove();
     const oldVideo = $('.dialog-player', dialog); if(oldVideo) oldVideo.remove();
@@ -59,10 +83,10 @@
     visible.forEach(({project, index}) => {
       const card = document.createElement('article'); card.className = 'project-card';
       const visual = document.createElement('button'); visual.className = 'project-visual'; visual.type = 'button'; visual.setAttribute('aria-label', 'View ' + (project.title || 'project'));
-      visual.style.setProperty('--position', imagePositions[index % imagePositions.length]);
+      visual.style.setProperty('--position', imagePositions[(project.slotIndex ?? index) % imagePositions.length]);
       const image = safeUrl(project.image);
-      if (image) { visual.style.backgroundImage = `linear-gradient(0deg,#0008,transparent 55%),url(${JSON.stringify(image)})`; visual.style.backgroundSize = 'cover'; visual.classList.add('has-custom-image'); }
-      const tag = document.createElement('span'); tag.className = 'demo-tag'; tag.textContent = project.demo ? 'CONCEPT / DEMO' : (project.category || 'CREATIVE WORK').toUpperCase();
+      const tag = document.createElement('span'); tag.className = 'demo-tag'; tag.textContent = project.url ? 'VIDEO' : 'DEMO VISUAL';
+      if (image) applyImage(visual, image, source => { setCustomBackground(visual, source); tag.textContent = (project.category || 'CREATIVE WORK').toUpperCase(); });
       const arrow = document.createElement('span'); arrow.className = 'project-arrow'; arrow.setAttribute('aria-hidden', 'true'); arrow.textContent = '▶'; visual.append(tag, arrow);
       visual.addEventListener('click', () => openProject(project, index));
       const info = document.createElement('div'); info.className = 'project-info';
@@ -78,9 +102,29 @@
   }));
   $('.dialog-close', dialog).addEventListener('click', () => dialog.close ? dialog.close() : dialog.removeAttribute('open'));
   $('.dialog-contact', dialog).addEventListener('click', () => dialog.close ? dialog.close() : dialog.removeAttribute('open'));
-  dialog.addEventListener('close',()=>{const player=$('.dialog-player',dialog);if(player)player.pause();});
+  dialog.addEventListener('close',()=>{const player=$('.dialog-player',dialog);if(player){player.pause();player.currentTime=0;}});
   dialog.addEventListener('click', event => { if (event.target === dialog && dialog.close) dialog.close(); });
   renderProjects();
+  $$('.hero-image').forEach((button, index) => button.addEventListener('click', () => openProject(heroProjects[index], index)));
+  fetch('/api/mediaslots').then(response => { if (!response.ok) throw new Error(); return response.json(); }).then(data => {
+    const slots = Array.isArray(data.slots) ? data.slots : [];
+    function slotFor(id) { return slots.find(slot => slot.id === id) || {}; }
+    function mergeSlot(base, slot, index) {
+      return { ...base, title:slot.title || base.title, category:slot.category || base.category,
+        body:slot.description || base.body, image:slot.imageUrl || '', url:slot.videoUrl || '',
+        demo:!(slot.imageUrl || slot.videoUrl), slotIndex:index };
+    }
+    heroProjects = heroDefaults.map((base,index) => mergeSlot(base, slotFor(`hero-${index+1}`), index));
+    $$('.hero-image').forEach((button,index) => {
+      const item = heroProjects[index]; const label = $('.image-label',button);
+      button.setAttribute('aria-label', 'View ' + item.title);
+      label.firstElementChild.textContent = item.category.toUpperCase();
+      label.lastElementChild.textContent = item.url ? 'VIEW CLIP' : 'DEMO FRAME';
+      if (item.image) applyImage(button,item.image,source => { setCustomBackground(button,source); label.lastElementChild.textContent = 'VIEW PROJECT'; });
+    });
+    slotProjects = examples.map((base,index) => mergeSlot(base,slotFor(`work-${index+1}`),index));
+    rebuildProjects();
+  }).catch(() => {});
   const defaultArticles=[
     {category:'Creative thinking', title:'Good creative doesn’t ask for attention. It earns it.', body:'The first seconds of a clip are a promise. Give viewers a clear reason to stay: a surprising observation, a direct question, or a real payoff. Don’t use a hook that the content cannot deliver.\n\nStart with the original story, not a trendy transition. Find a moment with a beginning, a shift in understanding, and a satisfying ending. Trim pauses only when doing so preserves the intention and meaning of the speaker.\n\nBefore publishing, watch once without sound and once without captions. Make sure the pacing is clear in both versions. Measure what you can verify, learn from the response, and then make the next edit better.'},
     {category:'Behind the work', title:'From a rough idea to something that moves.', body:'A podcast, livestream, or interview can contain many possible angles. Begin by identifying its strongest ideas. Keep a simple timestamp list, noting what happens, why the moment matters, and who might care.\n\nBuild a rough cut first. Then experiment with framing, captions and supporting imagery. Captions should be easy to read on small screens, and important dialogue should never be obscured by music or effects.\n\nReview the story before polishing the transitions. Make sure the finished clip is accurate and respects the permissions of the source content. Share a review link with the creator, make revisions, then prepare the final version for the intended platform.'},
@@ -107,9 +151,8 @@
   });
   fetch('/api/content').then(response => { if (!response.ok) throw new Error(); return response.json(); }).then(data => {
     if (Array.isArray(data.portfolio) && data.portfolio.length) {
-      projects = data.portfolio.filter(item => item.published !== false);
-      if (projects.length) { $('.work .demo-note').textContent = 'A selection of work from the ClipHavoc archive.'; renderProjects(); }
-      else { projects = examples; }
+      cmsProjects = data.portfolio.filter(item => item.published !== false);
+      rebuildProjects();
     }
     if (Array.isArray(data.faq) && data.faq.length) {
       const items = data.faq.filter(item => item.published !== false);
