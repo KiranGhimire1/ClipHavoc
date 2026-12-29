@@ -1,0 +1,10 @@
+dist/
+site.tar.gz
+.env
+.env.*
+!.env.example
+.local/
+node_modules/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
