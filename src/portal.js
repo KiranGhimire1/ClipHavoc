@@ -105,7 +105,7 @@ function metricTiles(items) {
 
 const platformNames = {
   tiktok: 'TikTok', instagram: 'Instagram Reels', youtube: 'YouTube Shorts',
-  x: 'X', facebook: 'Facebook Reels', multi: 'Multi-platform',
+  x: 'X', facebook: 'Facebook Reels', snapchat:'Snapchat Spotlight', multi: 'Multi-platform',
 };
 
 const slotPositions = {
@@ -162,14 +162,22 @@ function renderCampaigns(list) {
       actions.push(button(campaign.status === 'open' ? 'Close campaign' : 'Reopen campaign', 'campaign-status', campaign.id));
     }
     if (state.user.role === 'admin' && !hasReport) actions.push(button('Edit assignment', 'edit-campaign', campaign.id));
+    if(state.user.role==='admin'&&campaign.rewardModel) {
+      if(Number(campaign.funded)<Number(campaign.campaignBudget)) actions.push(button('Record client payment','fund-campaign',campaign.id));
+      if(!hasReport) actions.push(button('Increase budget','increase-budget',campaign.id));
+    }
     if (canManage && !hasReport) {
       actions.push(button('Create final report', 'new-report', campaign.id, 'primary'));
     }
     const metrics = campaign.metrics || {};
     const metricHtml = Object.keys(metrics).length
       ? `<div class="campaign-metrics">${[['Joined', metrics.joined], ['Tasks', metrics.tasks], ['Submitted', metrics.submitted], ['Approved', metrics.approved], ['Revision', metrics.revision]].map(([label, value]) => `<span><b>${esc(value ?? 0)}</b>${esc(label)}</span>`).join('')}</div>` : '';
-    const rate = Number(campaign.rate) > 0 ? `<small class="detail-line">Rate: ${esc(money(campaign.rate, campaign.currency))} per approved clip</small>` : '';
-    return `<article class="item campaign-card">${pill(hasReport ? 'final report published' : campaign.status)}<h3>${esc(campaign.title)}</h3><small>${esc(platformNames[campaign.platform] || campaign.platform || 'Multi-platform')}${campaign.managerName ? ` · ${esc(campaign.managerName)}` : ''}</small><p>${esc(campaign.brief || 'Campaign details are available from the campaign team.')}</p>${campaign.deadline ? `<small class="detail-line">Deadline: ${esc(campaign.deadline)}</small>` : ''}${rate}${campaign.sourceUrl && safeUrl(campaign.sourceUrl) ? `<a class="external" href="${esc(safeUrl(campaign.sourceUrl))}" target="_blank" rel="noopener noreferrer">Open source content</a>` : ''}${metricHtml}${actions.length ? `<div class="actions">${actions.join('')}</div>` : ''}</article>`;
+    const rate = campaign.rewardModel
+      ? `<div class="reward-strip"><span>${esc(campaign.rewardModel==='fixed'?'Fixed rate':campaign.rewardModel==='cpm'?'View rewards':'Hybrid rewards')}</span>${campaign.rewardModel!=='cpm'?`<b>${esc(money(campaign.rate))} / clip</b>`:''}${campaign.rewardModel!=='fixed'?`<b>${esc(money(campaign.cpm))} / 1,000 views</b>`:''}<small>${esc(campaign.maxClips)} clips max · ${esc(money(campaign.maxEarnings))} earnings cap · Published by ${esc(campaign.publisher)}</small></div>`
+      : Number(campaign.rate)>0?`<small class="detail-line">Rate: ${esc(money(campaign.rate,campaign.currency))} per approved clip</small>`:'';
+    const terms=campaign.campaignBudget!=null?`<div class="campaign-budget"><div><small>Campaign budget</small><strong>${esc(money(campaign.campaignBudget))}</strong></div><div><small>Received / due</small><strong>${esc(money(campaign.funded))} / ${esc(money(campaign.campaignBudget-campaign.funded))}</strong></div></div>`:'';
+    const distribution=String(campaign.platform||'').split(',').map(id=>platformNames[id]||id).join(' · ');
+    return `<article class="item campaign-card"><div class="campaign-cover"><span>${esc(distribution||'Multi-platform')}</span></div><div class="campaign-body">${pill(hasReport ? 'final report published' : campaign.status)}<h3>${esc(campaign.title)}</h3>${campaign.managerName?`<small>${esc(campaign.managerName)}</small>`:''}${terms}<p>${esc(campaign.brief || 'Campaign details are available from the campaign team.')}</p>${campaign.deadline ? `<small class="detail-line">Deadline: ${esc(campaign.deadline)}</small>` : ''}${rate}${campaign.sourceUrl && safeUrl(campaign.sourceUrl) ? `<a class="external" href="${esc(safeUrl(campaign.sourceUrl))}" target="_blank" rel="noopener noreferrer">Open source content</a>` : ''}${metricHtml}${actions.length ? `<div class="actions">${actions.join('')}</div>` : ''}</div></article>`;
   }));
 }
 
@@ -221,8 +229,10 @@ function renderSubmissions(list) {
 
 function renderEarnings(list) {
   if (!list.length) return empty('No earnings yet', 'Approved work with a campaign rate will appear here.');
-  return cards(list.map(earning => {
-    const actions = ['admin', 'manager', 'clipper'].includes(state.user.role) && earning.isMine && earning.status === 'available'
+  const available=list.filter(e=>e.isMine&&e.currency==='USD'&&e.status==='available').reduce((a,e)=>a+Number(e.amount||0),0);
+  const payout=available>=10?`<div class="payout-banner"><div><small>Available USD earnings</small><strong>${esc(money(available))}</strong></div>${button('Request payout','request-all','', 'primary')}</div>`:available>0?`<p class="notice">Available USD earnings: ${esc(money(available))}. Reach $10 to request a payout.</p>`:'';
+  return payout+cards(list.map(earning => {
+    const actions = ['admin', 'manager', 'clipper'].includes(state.user.role) && earning.isMine && earning.status === 'available' && earning.currency !== 'USD'
       ? button('Request payment', 'request-payment', earning.id, 'primary') : '';
     const copy = earning.status === 'available' ? 'Available for a manual payment request.'
       : earning.status === 'requested' ? 'Payment requested. An administrator will record the payment.'
@@ -281,7 +291,7 @@ function renderSlots() {
     const imageUrl = safeMediaUrl(slot.imageUrl);
     const previewStyle = imageUrl
       ? `background-image:linear-gradient(0deg,#251f1acc,transparent 60%),url(${JSON.stringify(imageUrl)})`
-      : `background-image:linear-gradient(0deg,#251f1acc,transparent 60%),url('/media/warm-portraits.webp');background-size:200% 200%;background-position:${slotPositions[slot.id] || '50% 50%'}`;
+      : `background-image:linear-gradient(0deg,#251f1acc,transparent 60%),url('/media/${slot.id.startsWith('hero')?'creator-editorial.webp':'equipment-editorial.webp'}');background-size:100% 100%,${slot.id.startsWith('hero')?'300% 100%':'200% 200%'};background-position:center,${slot.id.startsWith('hero')?['0% 0%','50% 0%','100% 0%'][Number(slot.id.at(-1))-1]:slotPositions[slot.id]}`;
     const video = safeMediaUrl(slot.videoUrl);
     const defaults = slotDefaults[slot.id] || { title: slot.id, category: 'Media', description: 'Default demo preview.' };
     return `<article class="slot-card"><div class="slot-preview" style="${esc(previewStyle)}"><span>${esc(slot.id)}</span>${video ? '<b class="video-tag">VIDEO</b>' : ''}</div><div class="slot-copy"><small>${esc(slot.id)}</small><h3>${esc(slot.title || defaults.title)}</h3><p>${esc(slot.category || defaults.category)} · ${esc(slot.description || defaults.description)}</p>${video ? `<a class="external" href="${esc(video)}" target="_blank" rel="noopener noreferrer">Open current video</a>` : '<small>No video saved</small>'}<div class="actions">${button('Edit slot', 'edit-slot', slot.id, 'primary')}</div></div></article>`;
@@ -321,7 +331,7 @@ function overview() {
 }
 
 const navByRole = {
-  admin: ['Overview', 'Campaigns', 'Applications', 'Tasks', 'Submissions', 'Earnings', 'Finance', 'Reports', 'Members', 'Media', 'Content', 'Inquiries', 'Audit'],
+  admin: ['Overview', 'Campaigns', 'Applications', 'Tasks', 'Submissions', 'Earnings', 'Finance', 'Reports', 'Members', 'Media', 'Content', 'Inquiries', 'Pricing', 'Audit'],
   manager: ['Overview', 'Campaigns', 'Applications', 'Tasks', 'Submissions', 'Earnings', 'Reports', 'Audit'],
   clipper: ['Overview', 'Campaigns', 'Applications', 'Tasks', 'Submissions', 'Earnings'],
   client: ['Overview', 'Campaigns', 'Reports'],
@@ -346,10 +356,16 @@ function workspace() {
     Content: ['Website content', 'Manage portfolio items, journal posts and FAQs.'],
     Inquiries: ['Contact inquiries', 'Read messages from the public contact form.'],
     Audit: ['Activity log', 'Review administrative changes.'],
+    Pricing: ['Platform pricing', 'Set the minimum client budget required for each distribution channel.'],
   };
   let content = '';
   let cta = '';
-  if (state.tab === 'Overview') content = overview();
+  if (state.tab === 'Overview') {
+    const phrase={admin:'CONTROL THE HAVOC.',manager:'KEEP CONTENT MOVING.',clipper:'CLIP. CREATE. EARN.',client:'ROLL OUT YOUR REACH.'}[role];
+    const action=role==='client'?'<a class="btn primary" href="/#contact">Build a campaign</a>':role==='clipper'?'<button class="btn primary" data-tab="Campaigns">Find campaigns</button>':button('Create campaign','new-campaign','','primary');
+    content=`<section class="studio-feature"><div><p>YOUR CLIPHAVOC WORKSPACE</p><h2>${phrase}</h2>${action}</div></section>`+overview();
+  }
+  if(state.tab==='Pricing') content='<div class="item"><h3>Distribution thresholds</h3><p>Minimum campaign budget is $250. Update individual platform thresholds for new campaigns; existing campaigns keep their agreed platform selections.</p>'+button('Edit platform thresholds','edit-pricing','','primary')+'</div>';
   if (state.tab === 'Campaigns') content = renderCampaigns(campaigns);
   if (state.tab === 'Applications') content = renderApplications(state.data.applications || []);
   if (state.tab === 'Tasks') content = renderTasks(state.data.tasks || []);
@@ -362,6 +378,7 @@ function workspace() {
   if (state.tab === 'Content') content = renderContent();
   if (state.tab === 'Inquiries') content = renderInquiries(state.data.inquiries || []);
   if (state.tab === 'Audit') content = renderAudit(state.data.audit || []);
+  if(role==='client'&&state.tab==='Campaigns') cta='<a class="btn primary" href="/#contact">Request a campaign</a>';
   if (['admin', 'manager'].includes(role) && state.tab === 'Campaigns') cta = button('Create campaign', 'new-campaign', '', 'primary');
   if (role === 'admin' && state.tab === 'Content') cta = button('Add content', 'new-content', '', 'primary');
   if (role === 'admin' && state.tab === 'Members') cta = '<span class="muted-inline">Roles are assigned by administrators.</span>';
@@ -446,38 +463,38 @@ function modal(title, fields, submitLabel, handler) {
   dialog.showModal();
 }
 
-function campaignForm(campaign) {
-  const editing = !!campaign;
-  const users = state.data.users || [];
-  const managers = [['', 'Unassigned'], ...users.filter(user => user.role === 'manager').map(user => [user.id, user.name || user.email])];
-  const clients = [['', 'Unassigned'], ...users.filter(user => user.role === 'client').map(user => [user.id, user.name || user.email])];
-  let fields = '';
-  if (!editing) fields = field('Campaign title', 'title', 'text', '', true, 'maxlength="160"')
-    + area('Campaign brief', 'brief', '', true, 8000)
-    + field('Source video URL', 'sourceUrl', 'url', '', true, 'maxlength="2048"')
-    + selectField('Platform', 'platform', Object.entries(platformNames), 'tiktok')
-    + field('Campaign budget (include currency)', 'budget', 'text', '', false)
-    + field('Deadline', 'deadline', 'date', '', false);
-  if (state.user.role === 'admin') {
-    fields += selectField('Manager', 'managerId', managers, campaign?.managerId || '')
-      + selectField('Client', 'clientId', clients, campaign?.clientId || '');
-  }
-  fields += field('Per approved clip rate', 'rate', 'text', campaign?.rate ?? '', false, 'inputmode="decimal" placeholder="12.50" pattern="[0-9]+([.][0-9]{1,2})?"')
-    + field('Currency', 'currency', 'text', campaign?.currency || 'USD', false, 'maxlength="3" pattern="[A-Za-z]{3}"');
-  modal(editing ? 'Edit campaign settings' : 'Create a campaign', fields, editing ? 'Save campaign' : 'Create campaign', async values => {
-    if (editing) {
-      const patch = { rate: values.rate, currency: values.currency };
-      if (state.user.role === 'admin') { patch.managerId = values.managerId; patch.clientId = values.clientId; }
-      await api(`campaigns/${encodeURIComponent(campaign.id)}`, 'PATCH', patch);
-    } else {
-      const payload = {
-        title: values.title, brief: values.brief, sourceUrl: values.sourceUrl, platform: values.platform,
-        budget: values.budget, deadline: values.deadline, rate: values.rate, currency: values.currency,
-      };
-      if (state.user.role === 'admin') { payload.managerId = values.managerId; payload.clientId = values.clientId; }
-      await api('campaigns', 'POST', payload);
+async function campaignForm(campaign) {
+  const editing=!!campaign, users=state.data.users||[];
+  const managers=[['','Unassigned'],...users.filter(u=>u.role==='manager').map(u=>[u.id,u.name||u.email])];
+  const clients=[['','Unassigned'],...users.filter(u=>u.role==='client').map(u=>[u.id,u.name||u.email])];
+  const plan=editing?null:await api('plans');
+  let fields='';
+  if(!editing)fields=field('Campaign title','title','text','',true,'maxlength="160"')
+    +area('Campaign brief','brief','',true,8000)+field('Source video URL','sourceUrl','url','',true,'maxlength="2048"')
+    +field('Campaign budget (USD)','budget','number','500',true,'min="250" step=".01"')
+    +'<fieldset class="studio-platforms"><legend>Distribution channels</legend>'+plan.platforms.map(p=>`<label class="checkbox"><input type="checkbox" name="platformChoice" value="${esc(p.id)}" data-min="${p.minimum}"> ${esc(p.name)} · from ${esc(money(p.minimum))}</label>`).join('')+'</fieldset>'
+    +field('Deadline','deadline','date','',false)
+    +selectField('Reward model','rewardModel',[['fixed','Fixed per approved clip'],['cpm','Per 1,000 eligible views'],['hybrid','Hybrid']], 'fixed')
+    +field('Fixed reward per clip (USD)','rate','number','10',true,'min="0" step=".01"')
+    +field('CPM reward (USD; 0 for fixed)','cpm','number','0',true,'min="0" step=".01"')
+    +field('Maximum clips per clipper','maxClips','number','20',true,'min="1" step="1"')
+    +field('Maximum earnings per clipper (USD)','maxEarnings','number','100',true,'min=".01" step=".01"')
+    +selectField('Publishing account','publisher',[['clipper','Clipper-owned'],['client','Client-owned'],['agency','ClipHavoc-owned']],'clipper')
+    +'<p class="field-note">25% commission · 50% upfront · 50% at completion. Record actual deposits before assigning work. Rewards are limited to funded campaign balance.</p>';
+  if(state.user.role==='admin')fields+=selectField('Manager','managerId',managers,campaign?.managerId||'')+selectField('Client','clientId',clients,campaign?.clientId||'');
+  if(editing&&!campaign.rewardModel)fields+=field('Per approved clip rate','rate','text',campaign?.rate??'',false)+field('Currency','currency','text',campaign?.currency||'USD',false,'maxlength="3"');
+  modal(editing?'Edit assignment':'Create a campaign',fields,editing?'Save assignment':'Create campaign',async(values,form)=>{
+    if(editing){const patch={};if(!campaign.rewardModel){patch.rate=values.rate;patch.currency=values.currency;}if(state.user.role==='admin'){patch.managerId=values.managerId;patch.clientId=values.clientId;}await api('campaigns/'+encodeURIComponent(campaign.id),'PATCH',patch);}
+    else{const platforms=[...form.querySelectorAll('[name=platformChoice]:checked')].map(x=>x.value);
+      if(!platforms.length)throw Error('Select at least one eligible platform.');
+      await api('campaigns','POST',{...values,platform:platforms[0],platforms,currency:'USD'});
     }
   });
+  if(!editing){
+    const form=document.querySelector('#modal form'),budget=form.elements.budget;
+    function update(){form.querySelectorAll('[name=platformChoice]').forEach(input=>{input.disabled=Number(budget.value)<Number(input.dataset.min);if(input.disabled)input.checked=false;});}
+    budget.addEventListener('input',update);update();
+  }
 }
 
 function applicationForm(campaign) {
@@ -495,10 +512,12 @@ function submitTaskForm(task) {
 function reviewForm(submission, decision) {
   const labels = { approved: 'Approve clip', rejected: 'Reject clip', revision: 'Request a revision' };
   const title = labels[decision];
-  const feedback = decision === 'revision' ? area('Revision instructions', 'feedback', '', true, 3000)
+  let feedback = decision === 'revision' ? area('Revision instructions', 'feedback', '', true, 3000)
     : area('Feedback (optional)', 'feedback', '', false, 3000);
+  const campaign=campaignFor(submission.campaignId);
+  if(decision==='approved'&&campaign?.rewardModel&&campaign.rewardModel!=='fixed')feedback+=field('Manually verified eligible views','eligibleViews','number','',true,'min="0" step="1"')+'<p class="field-note">Final view-based reward is calculated from this verified count, not predicted views.</p>';
   modal(title, feedback, title, values => api(`submissions/${encodeURIComponent(submission.id)}`, 'PATCH', {
-    status: decision, feedback: values.feedback, version: Number(submission.version || 1),
+    status: decision, feedback: values.feedback, version: Number(submission.version || 1), eligibleViews:values.eligibleViews,
   }));
 }
 
@@ -589,6 +608,13 @@ async function perform(action, id) {
   const slot = state.slots.find(item => item.id === id);
   const content = (state.data.content || []).find(item => item.id === id);
 
+  if(action==='edit-pricing'){
+    const plan=await api('plans');
+    return modal('Platform thresholds',plan.platforms.map(p=>field(p.name+' minimum (USD)',p.id,'number',p.minimum,true,'min="250" step=".01"')).join(''),'Save pricing',v=>api('thresholds','POST',v));
+  }
+  if(action==='fund-campaign') return modal('Record received client payment',field('Amount actually received (USD)','amount','number','',true,'min=".01" step=".01"')+field('Payment reference','reference','text','',true)+'<p class="field-note">Record only a payment already received. This does not charge the client.</p>','Record funding',v=>api('funding/'+encodeURIComponent(id),'PATCH',v));
+  if(action==='increase-budget') return modal('Increase campaign budget',field('New total budget (USD)','budget','number',campaign.campaignBudget,true,'min="250" step=".01"')+'<p class="field-note">Original agreed distribution platforms stay unchanged.</p>','Increase budget',v=>api('increase/'+encodeURIComponent(id),'PATCH',v));
+  if(action==='request-all'){await api('payments','POST',{allUSD:true});toast('Payout request recorded.');return reload();}
   if (action === 'new-campaign') return campaignForm();
   if (action === 'edit-campaign') return campaignForm(campaign);
   if (action === 'apply') return applicationForm(campaign);

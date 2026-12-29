@@ -53,3 +53,9 @@ npm test
 Published demo: https://cliphavoc.kiran-ghimir-6852.chatgpt.site
 
 The GitHub copy uses a portable hosting manifest; when deploying to a new Sites project, associate that project's ID through the hosting workflow.
+
+## V3 campaign rules
+- New USD campaigns start at $250. Platform unlock thresholds are editable by administrators in Pricing (initial provisional thresholds: $250 YouTube Shorts, $400 Instagram, $600 TikTok, $1,000 Facebook, $1,500 X, $2,500 Snapchat). Client inquiries record the selected budget and eligible platforms in the admin inbox. No estimated view projections are enabled.
+- The initial deposit is 50%, with the rest due after completion. Administrators manually record received funds with unique references. Rewards are constrained to 75% of recorded receipts (25% agency commission); this conservative safeguard can pause work if more funding is needed. No payment gateway is connected. Transaction fees are the agency's responsibility outside the app. Unused funds require manual reconciliation.
+- USD campaigns define fixed, CPM or hybrid rewards, publishing account, per-clipper task and earnings caps. View-based awards use a manually verified final count at approval; there is no social API sync. The admin may increase a campaign's budget without changing platforms. USD available earnings may be requested together once at least $10 is available.
+- Legacy non-USD workflows remain compatible. Generated creator portraits and equipment photos are illustrative, not endorsements or published client work.

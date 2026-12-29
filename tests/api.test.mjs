@@ -14,6 +14,7 @@ function setup(t, legacy, inspect) {
   legacy?.(sql);
   const upgrade = readFileSync(new URL("../drizzle/0001_studio.sql",import.meta.url),"utf8");
   for (const statement of upgrade.split("--> statement-breakpoint")) sql.exec(statement);
+  for (const file of ["0002_media_slots.sql","0003_campaign_terms.sql"]) sql.exec(readFileSync(new URL("../drizzle/"+file,import.meta.url),"utf8"));
   inspect?.(sql);
   const DB = {
     prepare(query) {
@@ -317,4 +318,42 @@ test("an interrupted approval rolls back its review, audit event and earning tog
   sql.exec("DROP TRIGGER stop_test;");
   await api("owner","submissions/"+sub.id,"PATCH",{status:"approved"});
   assert.equal((await dashboard(api,"editor")).earnings.length,1);
+});
+
+test("V3 pricing, campaign budget eligibility, deposit gate, reward caps and withdrawal",async t=>{
+  const api=setup(t);
+  const plans=await api(null,"plans");
+  assert.equal(plans.minimum,250);
+  await api(null,"contact","POST",{name:"Client",email:"client@example.test",message:"Podcast campaign",campaignBudget:200,platforms:["youtube"]},400);
+  await api(null,"contact","POST",{name:"Client",email:"client@example.test",message:"Podcast campaign",campaignBudget:250,platforms:["tiktok"]},400);
+  await api(null,"contact","POST",{name:"Client",email:"client@example.test",message:"Podcast campaign",campaignBudget:250,platforms:["youtube"]},201);
+  await person(api,"client","client");
+  await person(api,"editor");
+  await profile(api,"editor",{verified:true});
+  const base={...campaign,budget:"250",currency:"USD",rate:"10",rewardModel:"hybrid",cpm:"2",maxClips:1,maxEarnings:25,publisher:"clipper",platforms:["youtube"],clientId:"client"};
+  await api("owner","campaigns","POST",{...base,budget:"249.99"},400);
+  await api("owner","campaigns","POST",{...base,platforms:["youtube","tiktok"]},400);
+  const {id}=await api("owner","campaigns","POST",base,201);
+  const {id:app}=await apply(api,"editor",id);
+  await api("owner","applications/"+app,"PATCH",{status:"accepted"},409);
+  await api("client","funding/"+id,"PATCH",{amount:"125",reference:"dep"},403);
+  await api("owner","funding/"+id,"PATCH",{amount:"125",reference:"dep"});
+  await api("owner","funding/"+id,"PATCH",{amount:"125",reference:"dep"},409);
+  await accept(api,"owner",app);
+  await api("owner","tasks","POST",{applicationId:app},409);
+  const task=(await dashboard(api,"editor")).tasks[0];
+  await api("editor","tasks/"+task.id,"PATCH",{status:"started"});
+  const {id:submission}=await api("editor","submissions","POST",{taskId:task.id,url:"https://example.test/video"},201);
+  await api("owner","submissions/"+submission,"PATCH",{status:"approved",version:1},400);
+  await api("owner","submissions/"+submission,"PATCH",{status:"approved",version:1,eligibleViews:10000});
+  const earning=(await dashboard(api,"editor")).earnings[0];
+  assert.equal(earning.amount,25);
+  await api("editor","payments","POST",{allUSD:true},201);
+  await api("editor","payments","POST",{allUSD:true},409);
+  await api("owner","increase/"+id,"PATCH",{budget:500});
+  const c=(await dashboard(api,"client")).campaigns[0];assert.equal(c.campaignBudget,500);assert.equal(c.platform,"youtube");
+  const thresholds=Object.fromEntries(plans.platforms.map(p=>[p.id,p.minimum]));
+  await api("editor","thresholds","POST",thresholds,403);
+  await api("owner","thresholds","POST",{...thresholds,youtube:300});
+  assert.equal((await api(null,"plans")).platforms[0].minimum,300);
 });

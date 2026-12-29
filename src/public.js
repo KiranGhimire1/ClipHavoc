@@ -25,9 +25,9 @@
   const dialog = $('#project-dialog');
   const imagePositions = ['0% 0%', '100% 0%', '0% 100%', '100% 100%'];
   const heroDefaults = [
-    {title:'Motion', category:'motion', body:'A concept visual exploring moments made for the feed.', demo:true, slotIndex:0},
-    {title:'Culture', category:'podcast', body:'A concept visual inspired by conversations worth sharing.', demo:true, slotIndex:1},
-    {title:'Visuals', category:'stream', body:'A concept visual exploring creator-led content.', demo:true, slotIndex:2}
+    {title:'Raj Shamani — Podcast culture', category:'Podcast culture', body:'AI-generated illustrative portrait, not a client relationship or endorsement.', demo:true, slotIndex:0, hero:true},
+    {title:'MrBeast — YouTube entertainment', category:'YouTube entertainment', body:'AI-generated illustrative portrait, not a client relationship or endorsement.', demo:true, slotIndex:1, hero:true},
+    {title:'IShowSpeed — Stream highlights', category:'Stream highlights', body:'AI-generated illustrative portrait, not a client relationship or endorsement.', demo:true, slotIndex:2, hero:true}
   ];
   let heroProjects = heroDefaults;
   function applyImage(element, url, onReady) {
@@ -40,6 +40,7 @@
   function setCustomBackground(element, source) {
     element.style.backgroundImage = `linear-gradient(0deg,#1e1917a8,transparent 50%),url(${JSON.stringify(source)})`;
     element.style.backgroundSize = 'cover'; element.style.backgroundPosition = 'center';
+    element.style.setProperty('--custom-image',element.style.backgroundImage);
     element.classList.add('has-custom-image');
   }
   function rebuildProjects() { projects = [...slotProjects, ...cmsProjects]; renderProjects(); }
@@ -63,9 +64,9 @@
     const art = $('.dialog-image', dialog);
     const image = safeUrl(project.image);
     const position = imagePositions[(project.slotIndex ?? index) % imagePositions.length];
-    art.style.backgroundImage = "url('/media/warm-portraits.webp')";
-    art.style.backgroundSize = '200% 200%';
-    art.style.backgroundPosition = position;
+    art.style.backgroundImage = project.hero ? "url('/media/creator-editorial.webp')" : "url('/media/equipment-editorial.webp')";
+    art.style.backgroundSize = project.hero ? "300% 100%" : "200% 200%";
+    art.style.backgroundPosition = project.hero ? ['0% 0%','50% 0%','100% 0%'][project.slotIndex] : position;
     const key = String(Date.now()) + Math.random(); art.dataset.imageKey = key;
     if (image) applyImage(art, image, source => { if (art.dataset.imageKey === key) { art.style.backgroundImage = `url(${JSON.stringify(source)})`; art.style.backgroundSize = 'cover'; art.style.backgroundPosition = 'center'; } });
     let external = $('.dialog-video', dialog);
@@ -118,8 +119,8 @@
     $$('.hero-image').forEach((button,index) => {
       const item = heroProjects[index]; const label = $('.image-label',button);
       button.setAttribute('aria-label', 'View ' + item.title);
-      label.firstElementChild.textContent = item.category.toUpperCase();
-      label.lastElementChild.textContent = item.url ? 'VIEW CLIP' : 'DEMO FRAME';
+      label.firstElementChild.textContent = item.category;
+      label.lastElementChild.textContent = item.url ? 'View clip' : 'AI illustration';
       if (item.image) applyImage(button,item.image,source => { setCustomBackground(button,source); label.lastElementChild.textContent = 'VIEW PROJECT'; });
     });
     slotProjects = examples.map((base,index) => mergeSlot(base,slotFor(`work-${index+1}`),index));
@@ -136,18 +137,44 @@
   articleDialog.addEventListener('click',e=>{if(e.target===articleDialog)articleDialog.close();});
   function articleButton(parent,item){let b=document.createElement('button');b.className='article-read';b.type='button';b.textContent='READ ARTICLE';b.addEventListener('click',()=>readArticle(item));parent.append(b);}
   $$('.journal-grid article').forEach((article,i)=>{if(defaultArticles[i])articleButton(article,defaultArticles[i]);});
-  const form = $('#contact-form');
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    const status = $('.form-status', form); const button = $('button', form);
-    const data = Object.fromEntries(new FormData(form).entries());
-    button.disabled = true; status.textContent = 'Sending your message...';
+  const form = $('#contact-form'), budget = $('#campaign-budget'), list = $('#platform-list');
+  const submit = $('.builder-submit',form);
+  let plans=[], selected=new Set(), initialized=false;
+  const usd=n=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(n);
+  function updateBudget() {
+    const value=Number(budget.value); const cents=Math.round(value*100);
+    const valid=Number.isFinite(value)&&value>=250&&budget.validity.valid;
+    $('#deposit').textContent=valid?usd(Math.ceil(cents/2)/100):'—';
+    $('#balance').textContent=valid?usd(Math.floor(cents/2)/100):'—';
+    $$('.budget-presets button').forEach(b=>b.classList.toggle('active',Number(b.dataset.budget)===value));
+    list.replaceChildren();
+    plans.forEach(plan=>{
+      const eligible=valid&&value>=plan.minimum;
+      if(!eligible)selected.delete(plan.id);
+      if(eligible&&!initialized)selected.add(plan.id);
+      const label=document.createElement('label'); label.className='platform-row'+(eligible?'':' locked');
+      const input=document.createElement('input');input.type='checkbox';input.disabled=!eligible;input.checked=eligible&&selected.has(plan.id);
+      const name=document.createElement('span');name.textContent=plan.name;
+      const amount=document.createElement('small');amount.textContent=eligible?'Available':'From '+usd(plan.minimum);
+      input.addEventListener('change',()=>{input.checked?selected.add(plan.id):selected.delete(plan.id);submit.disabled=!selected.size||!valid;});
+      label.append(input,name,amount);list.append(label);
+    });
+    initialized=true;submit.disabled=!valid||!selected.size;
+  }
+  budget.addEventListener('input',updateBudget);
+  $$('.budget-presets button').forEach(button=>button.addEventListener('click',()=>{budget.value=button.dataset.budget;initialized=false;updateBudget();}));
+  fetch('/api/plans').then(r=>{if(!r.ok)throw Error();return r.json();}).then(data=>{plans=data.platforms;budget.min=data.minimum;updateBudget();}).catch(()=>{list.textContent='Platform pricing is unavailable. Please refresh to try again.';});
+  form.addEventListener('submit',async event=>{
+    event.preventDefault();if(!selected.size||!form.reportValidity())return;
+    const status=$('.form-status',form);const data=Object.fromEntries(new FormData(form).entries());data.platforms=[...selected];
+    submit.disabled=true;status.textContent='Sending your campaign request…';
     try {
-      const response = await fetch('/api/contact', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data)});
-      if (!response.ok) throw new Error('Could not send');
-      form.reset(); status.textContent = 'Thanks for reaching out. Your message has been sent.';
-    } catch { status.textContent = 'Sorry, we couldn’t send your message. Please try again.'; }
-    finally { button.disabled = false; }
+      const response=await fetch('/api/contact',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+      const result=await response.json();if(!response.ok)throw Error(result.error||'Could not send');
+      status.textContent='Your campaign request is saved. Our team will contact you to confirm the scope and payment. No payment has been collected.';
+      form.elements.name.value='';form.elements.email.value='';form.elements.message.value='';
+    } catch(e){status.textContent=e.message||'Could not send. Try again.';}
+    finally{updateBudget();}
   });
   fetch('/api/content').then(response => { if (!response.ok) throw new Error(); return response.json(); }).then(data => {
     if (Array.isArray(data.portfolio) && data.portfolio.length) {

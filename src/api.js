@@ -117,6 +117,56 @@ function clipMoney(rate) {
   return Number(whole) * 100 + Number(cents.padEnd(2, "0"));
 }
 
+// V3 campaigns use USD cents; legacy currency campaigns remain readable.
+const clipPlatforms = [
+  ["youtube","YouTube Shorts",25000],["instagram","Instagram Reels",40000],
+  ["tiktok","TikTok",60000],["facebook","Facebook Reels",100000],
+  ["x","X",150000],["snapchat","Snapchat Spotlight",250000]
+];
+async function clipPlans(db) {
+  const rows = (await db.prepare("SELECT platform,minimum_minor FROM platform_thresholds").all()).results;
+  const thresholds = new Map(rows.map(row => [row.platform,row.minimum_minor]));
+  return clipPlatforms.map(([id,name,min]) => ({id,name,minimum:(thresholds.get(id) ?? min)/100}));
+}
+function clipBudget(value) {
+  const amount = clipMoney(value);
+  clipCheck(amount >= 25000,400,"The minimum campaign budget is $250 USD.");
+  return amount;
+}
+async function clipPlanSelection(db,budget,platforms) {
+  const plans = await clipPlans(db);
+  clipCheck(Array.isArray(platforms) && platforms.length > 0 && new Set(platforms).size === platforms.length &&
+    platforms.every(id => plans.some(p => p.id === id && p.minimum*100 <= budget)),400,
+    "Choose at least one platform available at this budget.");
+  return platforms.join(",");
+}
+async function clipThresholds(ctx,data) {
+  clipRoleRequired(ctx.user,"admin");
+  const rows = await clipPlans(ctx.db);
+  const values=rows.map(p=>[p.id,clipBudget(data[p.id])]);
+  const writes=values.map(([id,amount])=>["INSERT INTO platform_thresholds(platform,minimum_minor) SELECT ?,? WHERE @authorized ON CONFLICT(platform) DO UPDATE SET minimum_minor=excluded.minimum_minor",id,amount]);
+  return clipChange(ctx,"Updated platform thresholds","pricing",null,["1"],writes);
+}
+async function clipFunding(ctx,id,data) {
+  clipRoleRequired(ctx.user,"admin");
+  const amount=clipMoney(data.amount), reference=clipText(data.reference,"a payment reference",160,true);
+  clipCheck(amount>0,400,"Enter a positive payment amount.");
+  const event=crypto.randomUUID();
+  return clipChange(ctx,"Recorded client funding",event,id,
+    ["EXISTS(SELECT 1 FROM campaign_terms t WHERE t.campaign_id=? AND t.funded_minor+?<=t.budget_minor AND NOT EXISTS(SELECT 1 FROM campaign_funding f WHERE f.campaign_id=t.campaign_id AND f.reference=?))",id,amount,reference],
+    [["INSERT INTO campaign_funding(id,campaign_id,amount_minor,reference,recorded_at) SELECT ?,?,?,?,? WHERE @authorized",event,id,amount,reference,ctx.now],
+    ["UPDATE campaign_terms SET funded_minor=funded_minor+? WHERE campaign_id=? AND @authorized",amount,id]],
+    {error:"Payment exceeds the campaign balance or the reference was already recorded."});
+}
+async function clipIncrease(ctx,id,data) {
+  clipRoleRequired(ctx.user,"admin");
+  const budget=clipBudget(data.budget);
+  return clipChange(ctx,"Increased campaign budget",id,id,
+    ["EXISTS(SELECT 1 FROM campaign_terms t JOIN campaigns c ON c.id=t.campaign_id WHERE t.campaign_id=? AND t.budget_minor<? AND "+clipLive+")",id,budget],
+    [["UPDATE campaign_terms SET budget_minor=? WHERE campaign_id=? AND @authorized",budget,id],
+    ["UPDATE campaigns SET budget=? WHERE id=? AND @authorized",String(budget/100),id]],
+    {error:"New budget must exceed the current budget and the campaign must not have a final report."});
+}
 function clipCurrency(value) {
   const currency = clipText(value, "the currency", 3).toUpperCase() || "USD";
   clipCheck(/^[A-Z]{3}$/.test(currency), 400, "Use a three-letter currency code.");
@@ -236,7 +286,12 @@ async function clipDashboard(db, user) {
   const assigned = client ? `${clipClientId} IS v.uid` : staff;
   const opportunity = client ? assigned : `(${staff} OR ${clipOpen} OR mine.id IS NOT NULL)`;
   const clientFields = `c.id,c.title,c.platform,c.deadline,c.created_at AS createdAt,
-    CASE WHEN ${clipOpen} THEN 'open' ELSE 'closed' END AS status`;
+    CASE WHEN ${clipOpen} THEN 'open' ELSE 'closed' END AS status,
+    t.reward_model AS rewardModel,t.cpm_minor/100.0 AS cpm,t.max_clips AS maxClips,
+    t.max_earnings_minor/100.0 AS maxEarnings,t.publisher,
+    CASE WHEN ${assigned} THEN t.budget_minor/100.0 END AS campaignBudget,
+    CASE WHEN ${assigned} THEN t.funded_minor/100.0 END AS funded,
+    CASE WHEN ${assigned} THEN (SELECT COALESCE(sum(e.amount_minor),0)/100.0 FROM earnings e JOIN submissions s ON s.id=e.submission_id WHERE s.campaign_id=c.id) END AS committed`;
   const memberFields = `,c.brief,c.rate_minor/100.0 AS rate,COALESCE(c.currency,'USD') AS currency,
     CASE WHEN ${staff} OR mine.status='accepted' THEN c.source_url ELSE '' END AS sourceUrl,
     CASE WHEN ${staff} THEN c.budget ELSE '' END AS budget,
@@ -244,7 +299,7 @@ async function clipDashboard(db, user) {
     CASE WHEN ${staff} THEN ${clipClientId} END AS clientId,CASE WHEN ${staff} THEN cp.name END AS clientName,
     (${staff}) AS canManage, (${staff} AND ${user.canReview ? 1 : 0}) AS canReview`;
   read("campaigns", `SELECT ${clientFields}${client ? "" : memberFields}
-    FROM campaigns c CROSS JOIN viewer v
+    FROM campaigns c CROSS JOIN viewer v LEFT JOIN campaign_terms t ON t.campaign_id=c.id
     LEFT JOIN applications mine ON mine.campaign_id=c.id AND mine.clipper_id=v.uid
     LEFT JOIN profiles mp ON mp.id=c.manager_id LEFT JOIN profiles cp ON cp.id=${clipClientId}
     WHERE ${opportunity} ORDER BY c.created_at DESC,c.id`);
@@ -317,6 +372,8 @@ async function clipDashboard(db, user) {
       campaign.canManage = !!campaign.canManage;
       campaign.canReview = !!campaign.canReview;
     }
+    if (!campaign.rewardModel) for (const key of ["rewardModel","cpm","maxClips","maxEarnings","publisher","campaignBudget","funded","committed"]) delete campaign[key];
+    if (client) for (const key of ["rewardModel","cpm","maxClips","maxEarnings","publisher","committed"]) delete campaign[key];
     if (metrics.has(campaign.id)) campaign.metrics = metrics.get(campaign.id);
   }
   for (const report of result.reports) report.metrics = metrics.get(report.campaignId);
@@ -362,10 +419,25 @@ async function clipCampaign(ctx, id, data) {
     const client = clipText(data.clientId, "the client", 256) || null;
     const manager = admin ? clipText(data.managerId, "the manager", 256) || null : user.id;
     const rate = clipMoney(data.rate), currency = clipCurrency(data.currency);
-    return clipChange(ctx, "Created campaign", campaignId, campaignId, clipAssignments(client,manager),
-      [[`INSERT INTO campaigns(id,creator_id,title,brief,source_url,platform,budget,deadline,status,created_at,
+    const isV3=currency==="USD";
+    const writes=[[`INSERT INTO campaigns(id,creator_id,title,brief,source_url,platform,budget,deadline,status,created_at,
          manager_id,client_id,rate_minor,currency) SELECT ?,?,?,?,?,?,?,?,'open',?,?,?,?,? WHERE @authorized`,
-        campaignId,user.id,title,brief,source,platform,budget,deadline,now,manager,client,rate,currency]],
+        campaignId,user.id,title,brief,source,platform,budget,deadline,now,manager,client,rate,currency]];
+    if(isV3) {
+      const amount=clipBudget(data.budget), platforms=await clipPlanSelection(db,amount,data.platforms ?? [platform]);
+      const model=clipChoice(data.rewardModel || "fixed",["fixed","cpm","hybrid"],"reward model");
+      const cpm=clipMoney(data.cpm), cap=clipMoney(data.maxEarnings ?? (amount/100*0.75).toFixed(2));
+      const limit=Number(data.maxClips ?? 20);
+      clipCheck(Number.isSafeInteger(limit)&&limit>0&&limit<=100000&&cap>0&&cap<=Math.floor(amount*0.75),400,"Set a valid clip and earnings limit within the reward pool.");
+      clipCheck((model==="cpm"||rate>0)&&(model==="fixed"||cpm>0),400,"Enter positive rates for the selected reward model.");
+      const publisher=clipChoice(data.publisher||"clipper",["clipper","client","agency"],"publisher");
+      // V3 funding is recorded separately by the administrator; no rewards can be approved before receipt.
+      writes[0][6]=platforms;
+      writes[0][7]=String(amount/100);
+      writes.push(["INSERT INTO campaign_terms(campaign_id,budget_minor,platforms,reward_model,cpm_minor,max_clips,max_earnings_minor,publisher) SELECT ?,?,?,?,?,?,?,? WHERE @authorized",
+        campaignId,amount,platforms,model,cpm,limit,cap,publisher]);
+    }
+    return clipChange(ctx, "Created campaign", campaignId, campaignId, clipAssignments(client,manager),writes,
       {created:true,error:"Choose an existing client and manager or leave them unassigned."});
   }
   const row = await db.prepare(`SELECT c.*,${clipClientId} AS client FROM campaigns c WHERE c.id=?`).bind(id).first();
@@ -380,6 +452,8 @@ async function clipCampaign(ctx, id, data) {
   const manager = "managerId" in data ? clipText(data.managerId,"the manager",256) || null : row.manager_id;
   const rate = "rate" in data ? clipMoney(data.rate) : row.rate_minor;
   const currency = clipCurrency(data.currency ?? row.currency);
+  const terms=await db.prepare("SELECT * FROM campaign_terms WHERE campaign_id=?").bind(id).first();
+  if(terms) clipCheck(currency==="USD" && rate===row.rate_minor,400,"V3 reward terms are locked once the campaign is created.");
   const [valid, ...params] = clipAssignments("clientId" in data ? client : null,"managerId" in data ? manager : null);
   return clipChange(ctx, editing ? "Updated campaign" : status === "open" ? "Reopened campaign" : "Closed campaign", id, id,
     [`${valid} AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=? AND c.manager_id IS ?
@@ -429,7 +503,7 @@ async function clipAssign(ctx, applicationId, data) {
   return clipChange(ctx, extra ? "Assigned task" : status === "accepted" ? "Accepted application and assigned task" :
     "Declined application", extra ? task : app,row.id,
     [`EXISTS (SELECT 1 FROM applications a JOIN campaigns c ON c.id=a.campaign_id
-      WHERE a.id=? AND a.status=? AND c.manager_id IS ? AND ${status === "accepted" ? clipOpen : clipLive})`,
+      WHERE a.id=? AND a.status=? AND c.manager_id IS ? AND ${status === "accepted" ? clipOpen + " AND NOT EXISTS(SELECT 1 FROM campaign_terms t WHERE t.campaign_id=c.id AND (t.funded_minor<((t.budget_minor+1)/2) OR (SELECT count(*) FROM tasks WHERE application_id=a.id)>=t.max_clips))" : clipLive})`,
       app,extra ? "accepted" : "pending",row.manager_id], writes, {created:extra});
 }
 
@@ -495,8 +569,25 @@ async function clipReview(ctx, id, data) {
   }
   writes.push([`UPDATE submissions SET status=?,revision=?,feedback=? WHERE id=? AND @authorized`,
     status === "revision" ? "pending" : status, +(status === "revision"),feedback,id]);
+  let rewardGuard="1", rewardArgs=[];
   if (status === "approved") {
-    writes.push([`INSERT INTO earnings(id,submission_id,amount_minor,currency,created_at)
+    const terms=await db.prepare("SELECT * FROM campaign_terms WHERE campaign_id=?").bind(row.campaign_id).first();
+    if(terms) {
+      const task = row.task_id ? await db.prepare("SELECT rate_minor FROM tasks WHERE id=?").bind(row.task_id).first() : null;
+      const base=terms.reward_model==="cpm"?0:(task?.rate_minor??row.rate_minor);
+      const views=terms.reward_model==="fixed"?0:clipCount(data.eligibleViews);
+      clipCheck(views!==null,400,"Enter manually verified eligible views before approving.");
+      const calculated=base+Math.floor((views||0)*terms.cpm_minor/1000);
+      clipCheck(Number.isSafeInteger(calculated)&&calculated>=0,400,"Invalid reward.");
+      const personal=(await db.prepare("SELECT COALESCE(sum(e.amount_minor),0) AS total FROM earnings e JOIN submissions s ON s.id=e.submission_id WHERE s.campaign_id=? AND s.clipper_id=?").bind(row.campaign_id,row.clipper_id).first()).total;
+      const amount=Math.min(calculated,Math.max(0,terms.max_earnings_minor-personal));
+      rewardGuard=`EXISTS (SELECT 1 FROM campaign_terms t WHERE t.campaign_id=? AND
+        (SELECT COALESCE(sum(e.amount_minor),0) FROM earnings e JOIN submissions s ON s.id=e.submission_id WHERE s.campaign_id=t.campaign_id)+? <= CAST(t.funded_minor*75/100 AS INTEGER)
+        AND (SELECT COALESCE(sum(e.amount_minor),0) FROM earnings e JOIN submissions s ON s.id=e.submission_id WHERE s.campaign_id=t.campaign_id AND s.clipper_id=?)=?)`;
+      rewardArgs=[row.campaign_id,amount,row.clipper_id,personal];
+      if(terms.reward_model!=="fixed") writes.push(["INSERT INTO clip_view_reviews(submission_id,eligible_views,recorded_by,recorded_at) SELECT ?,?,?,? WHERE @authorized",id,views,user.id,now]);
+      if(amount>0) writes.push(["INSERT INTO earnings(id,submission_id,amount_minor,currency,created_at) SELECT ?,?,?, 'USD',? WHERE @authorized",crypto.randomUUID(),id,amount,now]);
+    } else writes.push([`INSERT INTO earnings(id,submission_id,amount_minor,currency,created_at)
       SELECT ?,s.id,COALESCE(t.rate_minor,c.rate_minor),COALESCE(t.currency,c.currency,'USD'),?
       FROM submissions s JOIN campaigns c ON c.id=s.campaign_id LEFT JOIN tasks t ON t.id=s.task_id
       WHERE s.id=? AND COALESCE(t.rate_minor,c.rate_minor)>0 AND @authorized`,crypto.randomUUID(),now,id]);
@@ -504,18 +595,27 @@ async function clipReview(ctx, id, data) {
   const action = {approved:"Approved clip",rejected:"Rejected clip",revision:"Requested revision"}[status];
   return clipChange(ctx,action,id,row.campaign_id,
     [`EXISTS (SELECT 1 FROM submissions s JOIN campaigns c ON c.id=s.campaign_id
-      WHERE s.id=? AND s.status='pending' AND s.revision=0 AND s.version=? AND c.manager_id IS ? AND ${clipLive})`,
-      id,version,row.manager_id],writes,{error:"This submission changed or has already been reviewed. Refresh and try again."});
+      WHERE s.id=? AND s.status='pending' AND s.revision=0 AND s.version=? AND c.manager_id IS ? AND ${clipLive}) AND (${rewardGuard})`,
+      id,version,row.manager_id,...rewardArgs],writes,{error:"Submission changed or funded reward balance is insufficient. Refresh or record client funding."});
 }
 
 async function clipPayment(ctx, id, data) {
   const { db,user,now } = ctx;
   if (!id) {
     clipParticipant(user);
+    if(data.allUSD === true) {
+      const payment=crypto.randomUUID();
+      const eligible="e.currency='USD' AND s.clipper_id=? AND s.status='approved' AND NOT EXISTS(SELECT 1 FROM payments f WHERE f.earning_id=e.id)";
+      return clipChange(ctx,"Payment requested",payment,null,
+        [`(SELECT COALESCE(sum(e.amount_minor),0) FROM earnings e JOIN submissions s ON s.id=e.submission_id WHERE ${eligible})>=1000`,user.id],
+        [[`INSERT INTO payments(id,earning_id,created_at) SELECT lower(hex(randomblob(16))),e.id,? FROM earnings e JOIN submissions s ON s.id=e.submission_id WHERE ${eligible} AND @authorized`,now,user.id]],
+        {created:true,error:"At least $10 in approved, unrequested USD earnings is required."});
+    }
     const earning = clipText(data.earningId,"an earning",64,true);
-    const row = await db.prepare(`SELECT s.campaign_id FROM earnings e JOIN submissions s ON s.id=e.submission_id
+    const row = await db.prepare(`SELECT s.campaign_id,e.currency,e.amount_minor FROM earnings e JOIN submissions s ON s.id=e.submission_id
       WHERE e.id=? AND s.clipper_id=? AND s.status='approved'`).bind(earning,user.id).first();
     clipCheck(row,404,"Earning not found.");
+    clipCheck(row.currency!=="USD" || row.amount_minor>=1000,400,"Minimum USD withdrawal is $10. Request the available USD balance instead.");
     const payment = crypto.randomUUID();
     return clipChange(ctx,"Payment requested",payment,row.campaign_id,
       ["NOT EXISTS (SELECT 1 FROM payments WHERE earning_id=?)",earning],
@@ -605,8 +705,16 @@ export async function handleApi(request, env) {
         faq: rows.filter(row => row.type === "faq"),
       });
     }
+    if (!id && resource === "plans" && method === "GET") return clipJson({minimum:250,commission:25,platforms:await clipPlans(db)});
     if (!id && resource === "contact" && method === "POST") {
-      return await clipContact(db, await clipBody(request), now);
+      const data=await clipBody(request);
+      if(data.campaignBudget != null && data.campaignBudget !== "") {
+        const budget=clipBudget(data.campaignBudget);
+        const platforms=await clipPlanSelection(db,budget,data.platforms);
+        data.message="Campaign inquiry — USD "+(budget/100).toFixed(2)+"; platforms: "+platforms+
+          "; 50% upfront / 50% after completion. Client request, not payment.\n\n"+clipText(data.message,"campaign details",4000,true);
+      }
+      return await clipContact(db,data,now);
     }
     const user = await clipUser(request, env);
     if (!id && resource === "me" && method === "GET") return clipJson({ user });
@@ -630,6 +738,9 @@ export async function handleApi(request, env) {
         await db.prepare(`INSERT INTO profiles(id,name,role,created_at) VALUES (?,?,'clipper',?)
           ON CONFLICT(id) DO NOTHING`).bind(user.id,user.name,now).run();
       }
+      if (resource === "thresholds" && !id) return await clipThresholds(ctx,data);
+      if (resource === "funding" && id) return await clipFunding(ctx,id,data);
+      if (resource === "increase" && id) return await clipIncrease(ctx,id,data);
       if (resource === "campaigns") return await clipCampaign(ctx,id,data);
       if (resource === "applications") return id ? await clipAssign(ctx,id,data) : await clipJoin(ctx,data);
       if (resource === "tasks") return id ? await clipTask(ctx,id,data) : await clipAssign(ctx,null,data);
