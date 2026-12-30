@@ -11,11 +11,11 @@ function setup(t){
  const DB={async batch(statements){sql.exec('BEGIN');try{const results=[];for(const statement of statements)results.push(await statement.run());sql.exec('COMMIT');return results;}catch(error){sql.exec('ROLLBACK');throw error}},prepare(q){const s=sql.prepare(q);let args=[];return{bind(...x){args=x;return this},async first(){return s.get(...args)||null},async all(){return{results:s.all(...args)}},async run(){return{meta:s.run(...args)}}}}};
  const storage=new Map();
  const BUCKET={async put(k,v){storage.set(k,new Uint8Array(v))},async get(k,opt){const v=storage.get(k);if(!v)return null;return{body:opt?.range?v.slice(opt.range.offset,opt.range.offset+opt.range.length):v}},async delete(k){storage.delete(k)}};
- const env={DB,BUCKET,ADMIN_EMAIL:'owner@example.test'};
+ const env={DB,BUCKET};
  return async function call(path,method='GET',body,role='visitor',headers={}){
-   const id=role==='visitor'?{}:{'oai-authenticated-user-id':role,'oai-authenticated-user-email':role+'@example.test'};
+   const identity=role==='visitor'?null:{id:role,email:role+'@example.test',name:role,admin:role==='owner'};
    const json=body&&!(body instanceof Uint8Array);
-   return await handleMedia(new Request('https://studio.example.test'+path,{method,headers:{...id,...(json?{'Content-Type':'application/json'}:{}),...headers},body:json?JSON.stringify(body):body}),env)
+   return await handleMedia(new Request('https://studio.example.test'+path,{method,headers:{...(json?{'Content-Type':'application/json'}:{}),...headers},body:json?JSON.stringify(body):body}),{...env,IDENTITY:identity})
  }
 }
 test('seven fixed media slots retain last saved content on blank replacement',async t=>{
@@ -35,7 +35,7 @@ test('seven fixed media slots retain last saved content on blank replacement',as
  assert.equal((await api('/api/mediaslots/work-8','PATCH',{},'owner')),null);
 });
 test('uploads are admin-only, format-checked, private until linked, range-readable and replaceable',async t=>{
- const api=setup(t),png=Uint8Array.from([137,80,78,71,13,10,26,10,0,1,2,3]);
+ const api=setup(t),png=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/f9sAAAAASUVORK5CYII=','base64'));
  assert.equal((await api('/api/mediaupload','POST',png,'member',{'Content-Type':'image/png'})).status,403);
  assert.equal((await api('/api/mediaupload','POST',png,'owner',{'Content-Type':'video/mp4'})).status,400);
  assert.equal((await api('/api/mediaupload','POST',png,'owner',{'Content-Type':'image/png','Origin':'https://other.test'})).status,403);
@@ -47,7 +47,7 @@ test('uploads are admin-only, format-checked, private until linked, range-readab
  assert.equal((await api('/api/mediaslots/hero-1','PATCH',{videoUrl:url},'owner')).status,400);
  assert.equal((await api('/api/mediaslots/hero-1','PATCH',{imageUrl:url},'owner')).status,200);
  const visible=await api(url);assert.equal(visible.status,200);assert.deepEqual(new Uint8Array(await visible.arrayBuffer()),png);
- const range=await api(url,'GET',undefined,'visitor',{Range:'bytes=0-3'});assert.equal(range.status,206);assert.equal(range.headers.get('content-range'),'bytes 0-3/12');
+ const range=await api(url,'GET',undefined,'visitor',{Range:'bytes=0-3'});assert.equal(range.status,206);assert.equal(range.headers.get('content-range'),'bytes 0-3/'+png.length);
  assert.deepEqual(new Uint8Array(await range.arrayBuffer()),png.slice(0,4));
  await api('/api/mediaslots/hero-1','PATCH',{imageUrl:'https://example.test/new.jpg'},'owner');
  assert.equal((await api(url)).status,404);

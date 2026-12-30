@@ -77,3 +77,31 @@ body{font-size:16px;background:#281216;color:var(--paper)}
 .hero .hero-stage .hero-image.has-custom-image{background-size:cover!important;background-position:center!important;background-image:var(--custom-image)!important}
 .hero .image-disclosure{position:relative;z-index:5;margin:18px 0 0;line-height:1.5}
 @media(max-width:700px){.hero .hero-stage{gap:7px;margin-top:26px;grid-template-columns:repeat(3,minmax(0,1fr))}.hero .hero-stage .hero-image{aspect-ratio:2/3}.hero .hero-stage .image-two{aspect-ratio:2/3}.hero .image-disclosure{font-size:11px}}
+
+/* V4: preserve the natural 9:16 portrait tiles; no squashed contact sheets. */
+.work .project-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:clamp(16px,2.2vw,32px);max-width:1280px;margin:30px auto 0;align-items:start}
+.work .project-card:nth-child(even){margin-top:0}
+.work .project-visual{aspect-ratio:9/16;display:block;min-height:0;height:auto;background:#3d2422;border-radius:3px}
+.work .project-visual::before{background-image:linear-gradient(0deg,#211b1955,transparent 45%),url('/media/warm-portraits.webp');background-size:100% 100%,200% 200%;background-position:center,var(--position);background-repeat:no-repeat}
+.work .project-visual.has-custom-image{background-size:cover!important;background-position:center!important;background-repeat:no-repeat}
+.work .project-visual.has-custom-image::before{display:none}
+.work .project-info{display:block;padding-top:16px}
+.work .project-info h3{font-size:clamp(23px,2.15vw,32px);line-height:1.04}
+.work .project-info p{margin:10px 0 0}
+.work .project-visual .project-arrow{width:44px;height:44px;right:12px;bottom:12px}
+.hero .hero-stage{grid-template-columns:repeat(3,minmax(0,1fr));max-width:1280px;margin-inline:auto}
+.hero .hero-stage .hero-image,.hero .hero-stage .image-two{aspect-ratio:2/3}
+.creator-art{min-height:0;aspect-ratio:3/2}
+.dialog-image{background-repeat:no-repeat;border-radius:3px}
+.header-actions .signup-link{font-size:14px;color:#fff1db;padding:10px 14px;border:1px solid #a46e72;border-radius:2px;white-space:nowrap}
+.header-actions .signup-link:hover{background:#6b3038}
+@media(max-width:1100px){.desktop-nav{display:none}}
+@media(max-width:800px){.work .project-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:26px 16px;max-width:680px}.header-actions .signup-link{display:none}.header-actions .login-link{font-size:14px}}
+@media(max-width:380px){.work .project-visual .demo-tag{top:8px;left:8px;padding:5px;font-size:8px}.work .project-visual .project-arrow{width:33px;height:33px;right:8px;bottom:8px;font-size:14px}.work .project-info h3{font-size:22px}}
+@media (min-width:801px) and (max-width:1100px){
+  .menu-toggle{display:flex;flex-direction:column;gap:6px;border:1px solid #9c656c;background:transparent;padding:10px}
+  .menu-toggle span:not(.sr-only){display:block;width:20px;height:2px;background:#fff1db}
+  .mobile-nav:not([hidden]){display:grid;position:absolute;top:100%;left:0;right:0;padding:20px 5%;gap:18px;background:#321416;color:#fff1db}
+}
+
+#campaign-auth[hidden],.builder-submit[hidden]{display:none!important} #campaign-auth .text-link{margin-left:10px}

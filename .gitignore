@@ -8,3 +8,11 @@ node_modules/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+# Production environment credentials and local Wrangler state
+.dev.vars
+.dev.vars.*
+.wrangler/
+wrangler.toml
+*.db
+*.sqlite3
+backups/

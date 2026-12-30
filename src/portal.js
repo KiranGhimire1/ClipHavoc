@@ -11,8 +11,7 @@ const state = {
   slotsLoaded: false,
 };
 
-const signIn = '/signin-with-chatgpt?return_to=/app';
-const signOut = '/signout-with-chatgpt?return_to=/';
+const signIn = '/login';
 let toastTimer;
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -48,7 +47,8 @@ async function api(path, method = 'GET', data) {
     options.headers['Content-Type'] = 'application/json';
     options.body = JSON.stringify(data);
   }
-  const response = await fetch('/api/' + path, options);
+  const response = await fetch('/api/' + path, {...options,cache:'no-store'});
+  if(response.status===401&&path!=='me'){main.replaceChildren();location.replace('/login');throw Error('Your session expired. Please sign in.');}
   let body;
   try { body = await response.json(); }
   catch { throw Error('The server did not return a valid response. Please try again.'); }
@@ -70,6 +70,7 @@ async function uploadMedia(file, kind) {
   const response = await fetch('/api/mediaupload', {
     method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': file.type }, body: file,
   });
+  if(response.status===401){main.replaceChildren();location.replace('/login');throw Error('Your session expired.');}
   let body;
   try { body = await response.json(); }
   catch { throw Error('The upload response was invalid. Please try again.'); }
@@ -261,7 +262,7 @@ function renderReports(list) {
 
 function renderUsers(list) {
   if (!list.length) return empty('No studio members yet', 'Members will appear after they join the studio.');
-  return `<div class="member-list">${list.map(user => `<article class="member-row"><div><h3>${esc(user.name || user.email || 'Studio member')}</h3><p>${esc(user.email || '')}</p></div><div class="member-state">${pill(user.role || 'unassigned')}${user.verified ? pill('verified') : pill('unverified')}${user.canReview ? pill('can review') : ''}</div><div class="actions">${button('Manage member', 'edit-user', user.id)}${user.role === 'manager' ? button(user.canReview ? 'Remove review access' : 'Allow reviews', 'toggle-review', user.id) : ''}</div></article>`).join('')}</div>`;
+  return `<div class="member-list">${list.map(user => `<article class="member-row"><div><h3>${esc(user.name || user.email || 'Studio member')}</h3><p>${esc(user.email || '')}</p></div><div class="member-state">${pill(user.role || 'unassigned')}${user.suspended ? pill('suspended') : user.verified ? pill('verified') : pill('unverified')}${user.canReview ? pill('can review') : ''}</div><div class="actions">${button('Manage member', 'edit-user', user.id)}${user.role === 'manager' ? button(user.canReview ? 'Remove review access' : 'Allow reviews', 'toggle-review', user.id) : ''}</div></article>`).join('')}</div>`;
 }
 
 function renderContent() {
@@ -275,7 +276,7 @@ function renderContent() {
 
 function renderInquiries(list) {
   if (!list.length) return empty('No inquiries yet', 'Messages sent through the public contact form will be shown here.');
-  return cards(list.map(item => `<article class="item"><h3>${esc(item.name)}</h3><a class="external" href="mailto:${esc(item.email)}">${esc(item.email)}</a><p>${esc(item.message)}</p><small>${esc(formatDate(item.createdAt))}</small></article>`));
+  return cards(list.map(item => `<article class="item"><h3>${esc(item.name)}</h3><span class="external">${esc(item.email)}</span><p>${esc(item.message)}</p><small>${esc(formatDate(item.createdAt))}</small></article>`));
 }
 
 function formatDate(value) {
@@ -343,7 +344,7 @@ function workspace() {
   if (!tabs.includes(state.tab)) state.tab = 'Overview';
   const campaigns = state.data.campaigns || [];
   const headings = {
-    Overview: ['Welcome to the studio', 'Your current work and campaign activity.'],
+    Overview: [{admin:'Admin dashboard', manager:'Manager dashboard', client:'Client dashboard', clipper:'Clipper dashboard'}[role] || 'Your dashboard', 'Your current work and campaign activity.'],
     Campaigns: ['Campaigns', role === 'client' ? 'View assigned campaign progress and final reports.' : 'Review campaigns, assignments and deadlines.'],
     Applications: ['Applications', 'Track campaign applications and decisions.'],
     Tasks: ['Tasks', 'Start assigned work and submit clip links.'],
@@ -384,6 +385,7 @@ function workspace() {
   if (role === 'admin' && state.tab === 'Members') cta = '<span class="muted-inline">Roles are assigned by administrators.</span>';
   const displayName = state.user.name || state.user.email || 'Studio member';
   const roleLabel = role === 'admin' ? 'Administrator' : role;
+  if(Array.isArray(state.data.truncated)&&state.data.truncated.length)content='<div class="notice" role="status">Showing at most 500 recent records per category. Older records remain stored. Contact the administrator if you need an older record.</div>'+content;
   main.innerHTML = `<div class="workspace"><aside class="sidebar"><div class="aside-profile"><strong>${esc(displayName)}</strong><span>${esc(roleLabel)}</span></div><nav aria-label="Studio navigation">${tabs.map(tab => `<button class="navitem ${state.tab === tab ? 'active' : ''}" data-tab="${esc(tab)}" ${state.tab === tab ? 'aria-current="page"' : ''}>${esc(tab)}</button>`).join('')}</nav></aside><section class="panel" aria-labelledby="panel-title"><div class="panelhead"><div><p class="eyebrow">CLIPHAVOC STUDIO / ${esc(roleLabel)}</p><h1 id="panel-title">${esc(headings[state.tab]?.[0] || state.tab)}</h1><p>${esc(headings[state.tab]?.[1] || '')}</p></div>${cta}</div>${content}</section></div>`;
   if (state.tab === 'Media' && !state.slotsLoaded) refreshSlots().catch(error => { toast(error.message); });
 }
@@ -535,10 +537,12 @@ function userForm(user) {
   const roles = [['clipper', 'Clipper'], ['manager', 'Manager'], ['client', 'Client']];
   modal(`Manage ${user.name || user.email}`, selectField('Role', 'role', roles, user.role || 'clipper')
     + checkField('Verified clipper', 'verified', !!user.verified)
-    + checkField('Can review assigned campaigns', 'canReview', !!user.canReview), 'Save member', (values, form) => api(`users/${encodeURIComponent(user.id)}`, 'PATCH', {
+    + checkField('Can review assigned campaigns', 'canReview', !!user.canReview)
+    + checkField('Suspend account and revoke all production sessions', 'suspended', !!user.suspended), 'Save member', (values, form) => api(`users/${encodeURIComponent(user.id)}`, 'PATCH', {
     role: values.role,
     verified: form.elements.namedItem('verified').checked,
     canReview: form.elements.namedItem('canReview').checked,
+    suspended: form.elements.namedItem('suspended').checked,
   }));
 }
 
@@ -668,7 +672,7 @@ async function perform(action, id) {
 }
 
 function authScreen() {
-  main.innerHTML = `<section class="auth"><div class="auth-image" aria-hidden="true"></div><div class="auth-copy"><p class="eyebrow">THE CLIPHAVOC STUDIO</p><h1>Make your<br>next move.</h1><p>Launch campaigns, find editing work, and collaborate with creators in one place.</p><a class="btn primary" target="_top" href="${signIn}">Sign in / create account</a><p class="note">Use your email through ChatGPT sign-in. New members can join as a client or clipper.</p><a class="link" href="/">Explore ClipHavoc without an account</a></div></section>`;
+  main.innerHTML = `<section class="auth"><div class="auth-image" aria-hidden="true"></div><div class="auth-copy"><p class="eyebrow">THE CLIPHAVOC STUDIO</p><h1>Make your<br>next move.</h1><p>Launch campaigns, find editing work, and collaborate with creators in one place.</p><a class="btn primary" target="_top" href="${signIn}">Continue securely</a><p class="note">Sign in securely. New members can join as a client or clipper; administrators are provisioned privately.</p><a class="link" href="/">Explore ClipHavoc without an account</a></div></section>`;
 }
 
 function onboarding() {
@@ -716,8 +720,7 @@ document.addEventListener('submit', async event => {
     const discord = form.elements.namedItem('discord').value;
     const result = await api('onboard', 'POST', { role: state.role, name: memberName, discord });
     state.user = result.user;
-    await reload();
-    toast('Welcome to ClipHavoc.');
+    location.replace('/app');
   } catch (error) {
     form.removeAttribute('aria-busy');
     form.querySelector('.pending').textContent = '';
@@ -731,10 +734,25 @@ document.addEventListener('submit', async event => {
     const { user } = await api('me');
     state.user = user;
     if (!user) { authScreen(); return; }
-    topActions.innerHTML = '<a class="link" href="/">Website</a><a class="link" target="_top" href="' + signOut + '">Sign out</a>';
+    topActions.innerHTML = '<a class="link" href="/">Website</a><form action="/logout" method="post" style="display:inline"><button type="submit" class="btn">Sign out</button></form>';
     if (!user.role) { onboarding(); return; }
     await reload();
   } catch (error) {
-    main.innerHTML = `<section class="auth"><div class="auth-image" aria-hidden="true"></div><div class="auth-copy"><p class="eyebrow">STUDIO</p><h1>Unable to connect.</h1><p class="error" role="alert">${esc(error.message)}</p><button class="btn primary" type="button" onclick="location.reload()">Try again</button><a class="link" href="/">Back to website</a></div></section>`;
+    main.innerHTML = `<section class="auth"><div class="auth-image" aria-hidden="true"></div><div class="auth-copy"><p class="eyebrow">STUDIO</p><h1>Unable to connect.</h1><p class="error" role="alert">${esc(error.message)}</p><a class="btn primary" href="/app">Try again</a><a class="link" href="/">Back to website</a></div></section>`;
   }
 })();
+
+// Never restore a stale sensitive dashboard from the back/forward cache.
+// Recheck the authenticated session when returning to the tab or periodically.
+window.addEventListener('pageshow',e=>{if(e.persisted)location.reload();});
+async function recheckStudioSession(){
+ if(!state.user||document.hidden)return;
+ try{
+  const response=await fetch('/api/me',{credentials:'same-origin',cache:'no-store'});
+  if(!response.ok)throw Error();
+  const {user}=await response.json();
+  if(!user||user.id!==state.user.id||user.role!==state.user.role){main.replaceChildren();location.replace('/login');}
+ }catch{main.replaceChildren();location.replace('/app');}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)recheckStudioSession();});
+setInterval(recheckStudioSession,60000);

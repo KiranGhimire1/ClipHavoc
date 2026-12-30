@@ -14,7 +14,7 @@ function setup(t, legacy, inspect) {
   legacy?.(sql);
   const upgrade = readFileSync(new URL("../drizzle/0001_studio.sql",import.meta.url),"utf8");
   for (const statement of upgrade.split("--> statement-breakpoint")) sql.exec(statement);
-  for (const file of ["0002_media_slots.sql","0003_campaign_terms.sql"]) sql.exec(readFileSync(new URL("../drizzle/"+file,import.meta.url),"utf8"));
+  for (const file of ["0002_media_slots.sql","0003_campaign_terms.sql","0004_security.sql","0005_finance_security.sql"]) sql.exec(readFileSync(new URL("../drizzle/"+file,import.meta.url),"utf8"));
   inspect?.(sql);
   const DB = {
     prepare(query) {
@@ -40,20 +40,15 @@ function setup(t, legacy, inspect) {
       }
     },
   };
-  const env = { DB, ADMIN_EMAIL: "Owner@example.test" };
+  const env = { DB };
   return async (who, path, method = "GET", data, expected = 200, extra = {}) => {
-    const identity = who ? {
-      "oai-authenticated-user-id": who,
-      "oai-authenticated-user-email": who + "@example.test",
-      "oai-authenticated-user-full-name": "Ren%C3%A9%20Lee",
-      "oai-authenticated-user-full-name-encoding": "percent-encoded-utf-8",
-    } : {};
+    const identity=who?{id:who,email:who+"@example.test",name:"René Lee",admin:who==="owner"}:null;
     const request = new Request("https://studio.example.test/api/" + path, {
       method,
-      headers: { ...identity, "Content-Type": "application/json", ...extra },
+      headers: { "Content-Type": "application/json", ...extra },
       body: data === undefined ? undefined : JSON.stringify(data),
     });
-    const response = await handleApi(request, env);
+    const response = await handleApi(request, {...env,IDENTITY:identity});
     const body = await response.json();
     assert.equal(response.status, expected, method + " " + path + " " + JSON.stringify(body));
     assert.match(response.headers.get("cache-control"), /no-store/);
@@ -217,8 +212,9 @@ test("public CMS visibility, drafts, deletion, safe links and private contact in
     assert.deepEqual((await api(null, "content"))[type], []);
   }
   const contact = { name: "Chris", message: "A brief", email: "chris@example.test" };
-  await api(null, "contact", "POST", { ...contact, email: "invalid" }, 400);
-  await api(null, "contact", "POST", contact, 201);
+  await api(null, "contact", "POST", contact, 401);
+  await person(api,"chris","client");
+  await api("chris", "contact", "POST", {...contact,email:"spoof@example.test"}, 201);
   await api("etc", "onboard", "POST", { role: "client" }, 201);
   assert.deepEqual((await api("etc", "dashboard")).inquiries, []);
   assert.equal((await api("owner", "dashboard")).inquiries[0].email, contact.email);
@@ -324,10 +320,10 @@ test("V3 pricing, campaign budget eligibility, deposit gate, reward caps and wit
   const api=setup(t);
   const plans=await api(null,"plans");
   assert.equal(plans.minimum,250);
-  await api(null,"contact","POST",{name:"Client",email:"client@example.test",message:"Podcast campaign",campaignBudget:200,platforms:["youtube"]},400);
-  await api(null,"contact","POST",{name:"Client",email:"client@example.test",message:"Podcast campaign",campaignBudget:250,platforms:["tiktok"]},400);
-  await api(null,"contact","POST",{name:"Client",email:"client@example.test",message:"Podcast campaign",campaignBudget:250,platforms:["youtube"]},201);
   await person(api,"client","client");
+  await api("client","contact","POST",{name:"Client",email:"client@example.test",message:"Podcast campaign",campaignBudget:200,platforms:["youtube"]},400);
+  await api("client","contact","POST",{name:"Client",email:"client@example.test",message:"Podcast campaign",campaignBudget:250,platforms:["tiktok"]},400);
+  await api("client","contact","POST",{name:"Client",email:"client@example.test",message:"Podcast campaign",campaignBudget:250,platforms:["youtube"]},201);
   await person(api,"editor");
   await profile(api,"editor",{verified:true});
   const base={...campaign,budget:"250",currency:"USD",rate:"10",rewardModel:"hybrid",cpm:"2",maxClips:1,maxEarnings:25,publisher:"clipper",platforms:["youtube"],clientId:"client"};

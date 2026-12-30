@@ -1,0 +1,66 @@
+# Copy to wrangler.toml and replace EVERY REPLACE_* value.
+# This is a direct Cloudflare Workers deployment, not the old hosted demo.
+name = "cliphavoc-production"
+main = "dist/server/index.js"
+compatibility_date = "2026-12-30"
+
+# No alternate hostname or preview route exposing production data.
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "REPLACE_PRODUCTION_DOMAIN"
+custom_domain = true
+
+[vars]
+APP_ORIGIN = "https://REPLACE_PRODUCTION_DOMAIN"
+OIDC_ISSUER = "https://REPLACE_AUTH0_TENANT_DOMAIN/"
+OIDC_CLIENT_ID = "REPLACE_AUTH0_CLIENT_ID"
+# Only approved external image/video embeds; empty means same-origin media only.
+MEDIA_ALLOWED_ORIGINS = ""
+# Approved direct clip/source links. Use exact HTTPS origins, no wildcards.
+CLIP_LINK_ALLOWED_ORIGINS = "https://drive.google.com,https://docs.google.com,https://www.youtube.com,https://youtu.be,https://www.tiktok.com,https://www.instagram.com,https://www.dropbox.com,https://www.facebook.com,https://vimeo.com"
+# OIDC_CLIENT_SECRET and ADMIN_SUBJECT MUST be installed via wrangler secret put.
+# Never include them in this file or frontend code.
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cliphavoc-production"
+database_id = "REPLACE_D1_DATABASE_UUID"
+migrations_dir = "drizzle"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "cliphavoc-production-private"
+
+# Unique namespace IDs in your account. Separate IDs for staging.
+[[ratelimits]]
+name = "AUTH_LIMIT"
+namespace_id = "826401"
+simple = { limit = 20, period = 60 }
+
+[[ratelimits]]
+name = "API_LIMIT"
+namespace_id = "826402"
+simple = { limit = 240, period = 60 }
+
+[[ratelimits]]
+name = "WRITE_LIMIT"
+namespace_id = "826403"
+simple = { limit = 30, period = 60 }
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[observability]
+redact_query_string = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+# Keep application event codes; don't capture sign-in callback request URLs.
+invocation_logs = false
+persist = true
+
+[observability.traces]
+enabled = false

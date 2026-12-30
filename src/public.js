@@ -64,7 +64,8 @@
     const art = $('.dialog-image', dialog);
     const image = safeUrl(project.image);
     const position = imagePositions[(project.slotIndex ?? index) % imagePositions.length];
-    art.style.backgroundImage = project.hero ? "url('/media/creator-editorial.webp')" : "url('/media/equipment-editorial.webp')";
+    art.style.backgroundImage = project.hero ? "url('/media/creator-editorial.webp')" : "url('/media/warm-portraits.webp')";
+    art.style.aspectRatio = project.hero ? "2/3" : "9/16";
     art.style.backgroundSize = project.hero ? "300% 100%" : "200% 200%";
     art.style.backgroundPosition = project.hero ? ['0% 0%','50% 0%','100% 0%'][project.slotIndex] : position;
     const key = String(Date.now()) + Math.random(); art.dataset.imageKey = key;
@@ -139,6 +140,22 @@
   $$('.journal-grid article').forEach((article,i)=>{if(defaultArticles[i])articleButton(article,defaultArticles[i]);});
   const form = $('#contact-form'), budget = $('#campaign-budget'), list = $('#platform-list');
   const submit = $('.builder-submit',form);
+  let activeUser=null;
+  const authPrompt=$('#campaign-auth');
+  fetch('/api/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(data=>{
+    activeUser=data?.user||null;
+    if(activeUser){
+      $$('.login-link,.mobile-login').forEach(link=>{link.textContent='Dashboard';link.href='/app';});
+      $$('.signup-link,.mobile-signup').forEach(link=>link.remove());
+    }
+    if(activeUser?.role==='client'){
+      form.elements.name.value=activeUser.name||'';
+      form.elements.email.value=activeUser.email;
+      authPrompt.hidden=true;submit.hidden=false;updateBudget();
+    }else if(activeUser){
+      authPrompt.textContent='Only client accounts can submit campaign requests. Open your dashboard to manage your work.';
+    }
+  }).catch(()=>{});
   let plans=[], selected=new Set(), initialized=false;
   const usd=n=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(n);
   function updateBudget() {
@@ -156,23 +173,23 @@
       const input=document.createElement('input');input.type='checkbox';input.disabled=!eligible;input.checked=eligible&&selected.has(plan.id);
       const name=document.createElement('span');name.textContent=plan.name;
       const amount=document.createElement('small');amount.textContent=eligible?'Available':'From '+usd(plan.minimum);
-      input.addEventListener('change',()=>{input.checked?selected.add(plan.id):selected.delete(plan.id);submit.disabled=!selected.size||!valid;});
+      input.addEventListener('change',()=>{input.checked?selected.add(plan.id):selected.delete(plan.id);submit.disabled=activeUser?.role!=='client'||!selected.size||!valid;});
       label.append(input,name,amount);list.append(label);
     });
-    initialized=true;submit.disabled=!valid||!selected.size;
+    initialized=true;submit.disabled=activeUser?.role!=='client'||!valid||!selected.size;
   }
   budget.addEventListener('input',updateBudget);
   $$('.budget-presets button').forEach(button=>button.addEventListener('click',()=>{budget.value=button.dataset.budget;initialized=false;updateBudget();}));
   fetch('/api/plans').then(r=>{if(!r.ok)throw Error();return r.json();}).then(data=>{plans=data.platforms;budget.min=data.minimum;updateBudget();}).catch(()=>{list.textContent='Platform pricing is unavailable. Please refresh to try again.';});
   form.addEventListener('submit',async event=>{
-    event.preventDefault();if(!selected.size||!form.reportValidity())return;
+    event.preventDefault();if(activeUser?.role!=='client'||!selected.size||!form.reportValidity())return;
     const status=$('.form-status',form);const data=Object.fromEntries(new FormData(form).entries());data.platforms=[...selected];
     submit.disabled=true;status.textContent='Sending your campaign request…';
     try {
       const response=await fetch('/api/contact',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-      const result=await response.json();if(!response.ok)throw Error(result.error||'Could not send');
+      if(response.status===401){location.assign('/login');return;}const result=await response.json();if(!response.ok)throw Error(result.error||'Could not send');
       status.textContent='Your campaign request is saved. Our team will contact you to confirm the scope and payment. No payment has been collected.';
-      form.elements.name.value='';form.elements.email.value='';form.elements.message.value='';
+      form.elements.message.value='';
     } catch(e){status.textContent=e.message||'Could not send. Try again.';}
     finally{updateBudget();}
   });

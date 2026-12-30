@@ -166,3 +166,23 @@ body{background:radial-gradient(ellipse at 75% 10%,#51242b,transparent 55%),#321
 .campaign-cover{background-image:linear-gradient(0deg,#2c1016c7,transparent 65%),url('/media/equipment-editorial.webp');background-size:100% 100%,200% 200%;background-position:0 0,0 0}
 .auth-image{background-image:linear-gradient(0deg,#321416cf,transparent 60%),url('/media/equipment-editorial.webp');background-size:100% 100%,200% 200%;background-position:center,0 100%}
 .studio-feature{background-image:linear-gradient(90deg,#321416 3%,#321416e8 38%,transparent 100%),url('/media/equipment-editorial.webp');background-size:100% 100%,200% 200%;background-position:center,100% 100%}
+
+/* Local account pages share the existing warm burgundy studio identity. */
+.local-auth .auth-copy{width:100%;max-width:680px}
+.local-auth .auth-image{background-size:cover;background-image:linear-gradient(0deg,#321416cc,transparent 65%),url('/media/hero.webp');background-position:center}
+.local-auth-form{display:grid;gap:14px;margin-top:28px}
+.local-auth-form label:not(.auth-role){display:grid;gap:8px;font-size:14px;font-weight:700}
+.local-auth-form input:not([type=radio]){width:100%;padding:13px;border:1px solid #9f6770;border-radius:3px;background:#4e252c;color:#fff1db;font:inherit;min-width:0}
+.local-auth-form input:focus-visible,.auth-role:focus-within{outline:2px solid #efb0a5;outline-offset:2px}
+.auth-roles{padding:0;border:0;margin:5px 0 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.auth-roles legend{font-weight:700;font-size:14px;margin-bottom:10px}
+.auth-role{display:flex;gap:8px;align-items:flex-start;padding:13px;border:1px solid #9f6770;border-radius:3px;cursor:pointer;background:#4e252c;color:#fff1db}
+.auth-role:has(input:checked){border-color:#edada5;background:#71323e}
+.auth-role input{accent-color:#dc9095;flex:none;margin:4px 0 0}
+.auth-role strong,.auth-role small{display:block}
+.auth-role small{color:#edcfc5;font-size:12px;margin-top:5px;line-height:1.4}
+.local-auth-form .btn{width:100%;min-height:48px;margin:0}
+.local-auth-form .note{margin:0;font-size:12px;line-height:1.55;color:#e8c4ba}
+.auth-error{background:#652b34;color:#fff1db;border:1px solid #e7999c;padding:12px;margin:0;font-size:14px}
+.auth-switch a{color:#ffe8d9;text-decoration:underline;text-underline-offset:3px;font-weight:700}
+@media(max-width:700px){.local-auth .auth-image{min-height:180px;max-height:230px}.local-auth .auth-image:after{font-size:48px}.local-auth .auth-copy{padding:28px 20px}.auth-roles{grid-template-columns:1fr}}
